@@ -13,3 +13,11 @@ datos/
 
 # Log de auditoría de Central (se genera solo)
 auditoria.log
+
+# Claves privadas: nunca a git. Y el certificado del Registry, que se genera en cada equipo
+registry.key
+registry.crt
+*.key
+*_privada.pem
+# Clave pública de la Central: se genera en cada Central (local, Railway...)
+central_publica.pem

@@ -6,7 +6,8 @@
 #
 #  Rutas (JSON):
 #    POST   /registry/estaciones       Alta. Body {"id": "WS-05", "ubicacion": "Parque Norte"}
-#                                      201 creada · 409 ya registrada · 400 datos mal
+#                                      201 {"id", "token", "clave_publica_central"}
+#                                      409 ya registrada · 400 datos mal
 #    GET    /registry/estaciones/{id}  ¿Está registrada?   200 · 404 no existe
 #    DELETE /registry/estaciones/{id}  Baja.               200 · 404 no estaba registrada
 #
@@ -19,13 +20,30 @@
 #   - Escribe en la misma auditoría. Si fuera otro proceso, los dos llevarían
 #     su propio contador seq y se repetirían números.
 #
-#  Release 2, semana 2: el alta devolverá el token y la clave pública de la
-#  Central, y el HTTPS lo pone Railway en su dominio.
+#  HTTPS (canal seguro entre el Monitor y el Registry), dos formas:
+#   - En Railway: el dominio https://...up.railway.app ya es HTTPS. Railway
+#     pone el certificado y nos pasa la petición en HTTP normal.
+#   - En local / laboratorio: si existen registry.crt y registry.key (los crea
+#     generar_certificado.py), la Central abre ADEMÁS un servidor HTTPS solo
+#     para el Registry en el puerto WM_REGISTRY_HTTPS_PORT (8443 por defecto).
+#     El Monitor lo llama con verify="registry.crt".
+#   El certificado propio no se puede poner en el servidor web principal:
+#   Railway espera HTTP del contenedor y el panel dejaría de verse.
 # ============================================================
 import json
+import os
 import re
-from db_manager import registrar_estacion, get_registro_estacion, baja_estacion
+import ssl
+import hmac
+import hashlib
+import secrets
+import http.server
+from db_manager import DATA_DIR
+from db_manager import registrar_estacion, get_registro_estacion, baja_estacion, get_hash_token
 from auditoria import auditar
+import claves_central
+
+ITERACIONES_PBKDF2 = 100_000   # cuántas veces se repite el hash: hace muy lento probar tokens a lo bruto
 
 PREFIJO = "/registry"
 RUTA_LISTA = PREFIJO + "/estaciones"
@@ -49,8 +67,12 @@ def es_ruta_registry(ruta):
 
 # IP de quien hace la petición. En Railway las peticiones llegan a través de su
 # proxy, que pone la IP real del cliente en la cabecera X-Forwarded-For
-# ("ip_cliente, ip_proxy1, ..."); si no está, usamos la de la conexión
+# ("ip_cliente, ip_proxy1, ..."); si no está, usamos la de la conexión.
+# En el servidor HTTPS propio no hay proxy delante: ahí no hacemos caso de esa
+# cabecera, porque cualquiera podría escribirla para falsear su IP
 def ip_cliente(handler):
+    if not getattr(handler, "detras_de_proxy", True):
+        return handler.client_address[0]
     reenviada = handler.headers.get("X-Forwarded-For", "")
     if reenviada:
         return reenviada.split(",")[0].strip()
@@ -87,6 +109,38 @@ def atender(handler, metodo):
         return error(handler, 500, "Error interno del Registry")
 
 
+# ------------------------------------------------------------
+#  Token y hash irreversible
+# ------------------------------------------------------------
+
+# Hash del token con su sal: PBKDF2 con SHA-256 repetido 100 000 veces.
+# Es de un solo sentido: con el hash no se puede sacar el token. La sal (16
+# bytes aleatorios, distinta en cada estación) hace que dos tokens iguales
+# den hashes distintos y que no sirvan tablas de hashes precalculadas
+def calcular_hash(token, sal):
+    return hashlib.pbkdf2_hmac("sha256", token.encode("utf-8"), sal, ITERACIONES_PBKDF2)
+
+
+# Crea un token nuevo. Devuelve (token, sal_hex, hash_hex): el token se le da
+# a la estación UNA vez; en la base de datos solo se guardan la sal y el hash
+def crear_token():
+    token = secrets.token_hex(16)   # 32 caracteres hex aleatorios (secrets: aleatoriedad para seguridad)
+    sal = os.urandom(16)
+    return token, sal.hex(), calcular_hash(token, sal).hex()
+
+
+# True si el token es el de esa estación (lo usará la autenticación por socket).
+# Se recalcula el hash con la sal guardada y se compara con hmac.compare_digest,
+# que tarda lo mismo acierte o falle: así no se puede adivinar comparando tiempos
+def comprobar_token(ws_id, token):
+    guardado = get_hash_token(ws_id)
+    if guardado is None or not token:
+        return False
+    sal_hex, hash_hex = guardado
+    calculado = calcular_hash(token, bytes.fromhex(sal_hex))
+    return hmac.compare_digest(calculado, bytes.fromhex(hash_hex))
+
+
 # POST /registry/estaciones
 def alta(handler):
     ip = ip_cliente(handler)
@@ -116,8 +170,9 @@ def alta(handler):
         # El monitor manda REG#id#ubicacion: un # dentro de la ubicación rompería ese mensaje
         return error(handler, 400, "La ubicación no puede contener '#'")
 
-    # 3. Darla de alta
-    resultado = registrar_estacion(ws_id, ubicacion)
+    # 3. Darla de alta con un token nuevo (solo guardamos su sal y su hash)
+    token, sal_hex, hash_hex = crear_token()
+    resultado = registrar_estacion(ws_id, ubicacion, sal_hex, hash_hex)
     if resultado == "ya_registrada":
         auditar("REGISTRO_ALTA", f"Alta rechazada: {ws_id} ya está registrada", nivel="AVISO",
                 quien=ws_id, ip=ip, datos={"ubicacion": ubicacion, "resultado": resultado})
@@ -126,7 +181,10 @@ def alta(handler):
     auditar("REGISTRO_ALTA", f"{ws_id} dada de alta en el Registry ({ubicacion})",
             quien=ws_id, ip=ip, datos={"ubicacion": ubicacion, "resultado": resultado})
     print(f"[REGISTRY] Alta de {ws_id} ({ubicacion}) desde {ip}: {resultado}")
-    return responder(handler, 201, {"id": ws_id, "ubicacion": ubicacion, "registrada": True})
+    # El token solo viaja aquí, una vez y por HTTPS. Si la estación lo pierde,
+    # tendrá que darse de baja y de alta otra vez para obtener uno nuevo
+    return responder(handler, 201, {"id": ws_id, "token": token,
+                                    "clave_publica_central": claves_central.leer_publica_pem()})
 
 
 # GET /registry/estaciones/{id}
@@ -149,3 +207,63 @@ def baja(handler, ws_id):
     if al_dar_de_baja:
         al_dar_de_baja(ws_id)
     return responder(handler, 200, {"id": ws_id, "registrada": False})
+
+
+# ------------------------------------------------------------
+#  Servidor HTTPS propio (certificado autofirmado)
+# ------------------------------------------------------------
+
+# Rutas del certificado y la clave: las variables de entorno WM_REGISTRY_CERT y
+# WM_REGISTRY_KEY, o registry.crt y registry.key en DATA_DIR. (None, None) si no están
+def rutas_certificado():
+    cert = os.environ.get("WM_REGISTRY_CERT") or os.path.join(DATA_DIR, "registry.crt")
+    clave = os.environ.get("WM_REGISTRY_KEY") or os.path.join(DATA_DIR, "registry.key")
+    if os.path.exists(cert) and os.path.exists(clave):
+        return cert, clave
+    return None, None
+
+
+# Manejador del servidor HTTPS: solo atiende las rutas del Registry
+class ManejadorRegistryHTTPS(http.server.BaseHTTPRequestHandler):
+    detras_de_proxy = False   # aquí la IP es la de la conexión (ver ip_cliente)
+
+    def log_message(self, formato, *args):
+        pass
+
+    def _responder(self, codigo, tipo, cuerpo):
+        datos = cuerpo.encode("utf-8")
+        self.send_response(codigo)
+        self.send_header("Content-Type", tipo)
+        self.send_header("Content-Length", str(len(datos)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(datos)
+
+    def _atender(self, metodo):
+        if es_ruta_registry(self.path):
+            atender(self, metodo)
+        else:
+            error(self, 404, "Aquí solo está el Registry: /registry/estaciones")
+
+    def do_GET(self):
+        self._atender("GET")
+
+    def do_POST(self):
+        self._atender("POST")
+
+    def do_DELETE(self):
+        self._atender("DELETE")
+
+
+# Arranca el servidor HTTPS (la Central lo lanza en un hilo).
+# Es un servidor HTTP normal al que se le "envuelve" el socket con TLS:
+# todo lo que pasa por él va cifrado y el cliente puede comprobar el certificado
+def iniciar_https(puerto, cert, clave):
+    servidor = http.server.ThreadingHTTPServer(("0.0.0.0", puerto), ManejadorRegistryHTTPS)
+    servidor.daemon_threads = True
+    contexto = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    contexto.minimum_version = ssl.TLSVersion.TLSv1_2   # nada de versiones viejas e inseguras
+    contexto.load_cert_chain(cert, clave)
+    servidor.socket = contexto.wrap_socket(servidor.socket, server_side=True)
+    print(f"[REGISTRY] Registry con HTTPS propio en https://0.0.0.0:{puerto}{RUTA_LISTA}")
+    servidor.serve_forever()

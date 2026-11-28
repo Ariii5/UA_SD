@@ -40,6 +40,11 @@ from prompt_toolkit.widgets import TextArea
 from db_manager import *
 from auditoria import auditar, obtener_eventos, ultimo_seq_auditoria
 import WM_Registry
+import claves_central
+import ipaddress
+from cryptography.fernet import Fernet
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import padding
 import logging
 logging.getLogger("kafka").addHandler(logging.NullHandler())   # para que kafka-python no llene la pantalla de avisos
 
@@ -196,10 +201,86 @@ def procesar_trama_monitor(ws_id, texto, ip="-"):
         print(f"[CENTRAL] Trama desconocida de {ws_id}: {texto!r}")
 
 
+# ------------------------------------------------------------
+#  Autenticación por socket (Release 2)
+# ------------------------------------------------------------
+
+# Relleno RSA para cifrar: OAEP con SHA-256 (el mismo en Central y Monitor).
+# Con OAEP cifrar dos veces lo mismo da resultados distintos
+OAEP = padding.OAEP(mgf=padding.MGF1(algorithm=hashes.SHA256()), algorithm=hashes.SHA256(), label=None)
+MAX_TRAMA_REGISTRO = 16_384   # bytes: la trama REG ocupa unos 1 200; más que esto es basura
+
+
+# Error de autenticación: lleva el motivo (para la auditoría) y una frase
+class AutenticacionFallida(Exception):
+    def __init__(self, motivo, frase, ws_id="DESCONOCIDO"):
+        super().__init__(frase)
+        self.motivo, self.frase, self.ws_id = motivo, frase, ws_id
+
+
+# Lee del socket hasta el primer "\n". La trama REG ocupa más de 1 024 bytes
+# (lleva una clave pública entera), así que un solo recv(1024) no basta: puede
+# llegar en varios trozos. Devuelve (línea, lo que haya llegado detrás)
+def leer_linea(sock, buffer=b""):
+    while b"\n" not in buffer:
+        if len(buffer) > MAX_TRAMA_REGISTRO:
+            raise AutenticacionFallida("FORMATO", "trama de registro demasiado larga")
+        trozo = sock.recv(4096)
+        if not trozo:
+            raise AutenticacionFallida("FORMATO", "cerró la conexión sin terminar el registro")
+        buffer += trozo
+    linea, resto = buffer.split(b"\n", 1)
+    return linea.decode("utf-8", "replace").strip(), resto
+
+
+# Comprueba la trama REG#id#token_cifrado#publica_monitor[#ip] y devuelve
+# (ws_id, clave pública del monitor, ip que declara el monitor o None).
+# Si algo falla lanza AutenticacionFallida con el motivo
+def comprobar_trama_registro(linea):
+    partes = linea.split("#")
+    if len(partes) not in (4, 5) or partes[0] != "REG":
+        raise AutenticacionFallida("FORMATO", "registro mal formado (se esperaba REG#id#token#clave)")
+    ws_id = partes[1].strip().upper()
+
+    # La estación tiene que existir y estar dada de alta en el Registry
+    registro = get_registro_estacion(ws_id)
+    if registro is None:
+        raise AutenticacionFallida("NO_EXISTE", "no existe", ws_id)
+    if not registro[2]:
+        raise AutenticacionFallida("DADA_DE_BAJA", "no está registrada en el Registry", ws_id)
+
+    # El token llega cifrado con NUESTRA clave pública: solo nuestra privada lo descifra
+    try:
+        token = claves_central.cargar_privada().decrypt(base64.b64decode(partes[2]), OAEP).decode("utf-8")
+    except Exception:
+        raise AutenticacionFallida("TOKEN_ILEGIBLE", "el token no está cifrado con la clave de la Central", ws_id)
+
+    # Se compara su hash con el guardado (el token nunca se guarda)
+    if not WM_Registry.comprobar_token(ws_id, token):
+        raise AutenticacionFallida("TOKEN_INCORRECTO", "token incorrecto", ws_id)
+
+    # La clave pública del monitor (PEM pasado a base64, porque el PEM tiene saltos de línea)
+    try:
+        publica_monitor = serialization.load_pem_public_key(base64.b64decode(partes[3]))
+    except Exception:
+        raise AutenticacionFallida("FORMATO", "la clave pública del monitor no es válida", ws_id)
+
+    # IP que dice tener el monitor (opcional). Hace falta en Railway: ahí la
+    # conexión llega desde el proxy y client_address no es la IP de la estación
+    ip_declarada = None
+    if len(partes) == 5:
+        try:
+            ip_declarada = str(ipaddress.ip_address(partes[4].strip()))
+        except ValueError:
+            pass
+    return ws_id, publica_monitor, ip_declarada
+
+
 # Atiende a un monitor. Cada monitor que se conecta tiene su propio hilo
 # ejecutando esta función. Pasos:
 #   1. Saludo: el monitor manda ENQ y le contestamos ACK
-#   2. Registro: manda REG#id#ubicacion y lo comprobamos en la BD
+#   2. Autenticación: manda REG#id#token_cifrado#publica_monitor[#ip]\n. Si el
+#      token es bueno le contestamos ACK y CLAVE#<su clave simétrica cifrada>\n
 #   3. Escucha: recibimos sus PING y sus avisos hasta que se desconecte
 def handle_monitor_client(client_socket, client_address):
     ws_id = None
@@ -224,61 +305,60 @@ def handle_monitor_client(client_socket, client_address):
         client_socket.sendall(ACK)
         print(f"[CENTRAL] Handshake superado con {client_address}. Esperando registro...")
 
-        # --- 2. Registro: REG#id#ubicacion ---
-        reg_data = client_socket.recv(1024).decode('utf-8').strip()
-        partes = reg_data.split("#")
-
-        if len(partes) == 3 and partes[0] == "REG":
-            ws_id = partes[1]
-            ubicacion = partes[2]
-
-            if autenticar_estacion(ws_id, ubicacion):
-                with lock_monitores:
-                    duplicado = ws_id in monitores_conectados
-                    if not duplicado:
-                        monitores_conectados[ws_id] = client_socket
-                if duplicado:
-                    # Ya hay un monitor conectado con este ID: rechazamos al segundo.
-                    # Si el primero estaba colgado, a los 6 s sin PING se da por
-                    # desconectado y el nuevo podrá entrar en su siguiente intento
-                    client_socket.sendall(NACK)
-                    print(f"[CENTRAL] Rechazado: ya hay un Monitor conectado como {ws_id}.")
-                    auditar("AUTH_FALLIDA", f"{ws_id} rechazada: ya hay un monitor conectado con ese ID",
-                            nivel="AVISO", quien=ws_id, ip=ip,
-                            datos={"motivo": "DUPLICADO", "ubicacion": ubicacion})
-                    return
-                actualizar_estado_estacion(ws_id, "DISPONIBLE")
-                client_socket.sendall(ACK)
-                print(f"[CENTRAL] Estación {ws_id} ({ubicacion}) autenticada con éxito -> Estado: DISPONIBLE")
-                auditar("AUTH_OK", f"{ws_id} autenticada", quien=ws_id, ip=ip,
-                        datos={"ubicacion": ubicacion})
-            else:
-                client_socket.sendall(NACK)
-                print(f"[CENTRAL] Error: Estación {ws_id} no coincide en BD.")
-                # Miramos por qué ha fallado, para que la auditoría lo diga claro
-                registro = get_registro_estacion(ws_id)
-                if registro is None:
-                    motivo, frase = "NO_EXISTE", "no existe"
-                elif not registro[2]:
-                    motivo, frase = "DADA_DE_BAJA", "está dada de baja en el Registry"
-                else:
-                    motivo, frase = "UBICACION_INCORRECTA", "la ubicación no coincide"
-                auditar("AUTH_FALLIDA", f"{ws_id} rechazada: {frase}",
-                        nivel="AVISO", quien=ws_id, ip=ip,
-                        datos={"motivo": motivo, "ubicacion": ubicacion})
-                return
-        else:
+        # --- 2. Autenticación: REG#id#token_cifrado#publica_monitor[#ip] ---
+        try:
+            linea, resto = leer_linea(client_socket)
+            ws_id_pedido, publica_monitor, ip_declarada = comprobar_trama_registro(linea)
+        except AutenticacionFallida as fallo:
             client_socket.sendall(NACK)
-            auditar("AUTH_FALLIDA", f"Conexión desde {ip} rechazada: registro mal formado",
-                    nivel="AVISO", quien="DESCONOCIDO", ip=ip,
-                    datos={"motivo": "FORMATO", "recibido": reg_data[:100]})
+            print(f"[CENTRAL] Autenticación rechazada ({fallo.ws_id}): {fallo.frase}")
+            # En los fallos la IP es la de la conexión: lo que diga el que llama no es de fiar
+            auditar("AUTH_FALLIDA", f"{fallo.ws_id} rechazada: {fallo.frase}",
+                    nivel="AVISO", quien=fallo.ws_id, ip=ip, datos={"motivo": fallo.motivo})
             return
+        except socket.timeout:
+            client_socket.sendall(NACK)
+            auditar("AUTH_FALLIDA", f"Conexión desde {ip} rechazada: no completó el registro a tiempo",
+                    nivel="AVISO", quien="DESCONOCIDO", ip=ip, datos={"motivo": "TIMEOUT_REGISTRO"})
+            return
+
+        # Una vez autenticada, la IP que declara la estación es la que usamos en la auditoría
+        ip_conexion = ip
+        if ip_declarada:
+            ip = ip_declarada
+
+        with lock_monitores:
+            duplicado = ws_id_pedido in monitores_conectados
+            if not duplicado:
+                monitores_conectados[ws_id_pedido] = client_socket
+        if duplicado:
+            # Ya hay un monitor conectado con este ID: rechazamos al segundo.
+            # Si el primero estaba colgado, a los 6 s sin PING se da por
+            # desconectado y el nuevo podrá entrar en su siguiente intento
+            client_socket.sendall(NACK)
+            print(f"[CENTRAL] Rechazado: ya hay un Monitor conectado como {ws_id_pedido}.")
+            auditar("AUTH_FALLIDA", f"{ws_id_pedido} rechazada: ya hay un monitor conectado con ese ID",
+                    nivel="AVISO", quien=ws_id_pedido, ip=ip_conexion, datos={"motivo": "DUPLICADO"})
+            return
+        ws_id = ws_id_pedido   # a partir de aquí el finally la dará por desconectada al salir
+
+        # --- Clave simétrica de la estación ---
+        # Una nueva en cada autenticación (Fernet: AES-128 + HMAC-SHA256). Se guarda
+        # en la BD y se le manda cifrada con SU clave pública: solo ella la puede leer
+        clave = Fernet.generate_key()
+        guardar_clave_ws(ws_id, clave.decode("ascii"))
+        clave_cifrada = base64.b64encode(publica_monitor.encrypt(clave, OAEP)).decode("ascii")
+        actualizar_estado_estacion(ws_id, "DISPONIBLE")
+        client_socket.sendall(ACK + f"CLAVE#{clave_cifrada}\n".encode("utf-8"))
+        print(f"[CENTRAL] Estación {ws_id} autenticada con éxito -> Estado: DISPONIBLE (clave enviada)")
+        auditar("AUTH_OK", f"{ws_id} autenticada", quien=ws_id, ip=ip,
+                datos={"ip_conexion": ip_conexion, "clave_nueva": True})
 
         # --- 3. Escucha ---
         # El monitor manda un PING cada 2 s. Si en 6 s no llega nada (monitor
         # colgado, red cortada...), salta el timeout y la damos por desconectada
         client_socket.settimeout(TIMEOUT_MONITOR)
-        buffer = ""
+        buffer = resto.decode("utf-8", "replace")
         while True:
             try:
                 msg = client_socket.recv(1024)
@@ -737,8 +817,13 @@ def iniciar_kafka(broker):
             acks="all",
             retries=5,
         )
-    except NoBrokersAvailable as e:
-        print(f"[CENTRAL-RIEGO] AVISO: no hay Kafka en {broker}. Central funcionará solo con sockets.")
+    except Exception as e:
+        # Normalmente es NoBrokersAvailable (Kafka apagado o dirección mal), pero
+        # según la versión de Python y de kafka-python puede salir otro error
+        # (en Python 3.15: "ValueError: Invalid file object: None"). Sea cual sea,
+        # la Central sigue funcionando con sockets, el panel y el Registry
+        print(f"[CENTRAL-RIEGO] AVISO: no se pudo conectar con Kafka en {broker} ({type(e).__name__}). "
+              "Central funcionará solo con sockets.")
         auditar_error("iniciar_kafka", e, datos={"broker": broker})
         return
     crear_topics(broker)
@@ -1790,6 +1875,9 @@ if __name__ == "__main__":
 
     # Base de datos: todas las estaciones empiezan DESCONECTADAS
     init_db()
+    # Par RSA de la Central (central_privada.pem y central_publica.pem en DATA_DIR)
+    if claves_central.asegurar_par_central():
+        print("[CENTRAL] Par de claves RSA de la Central creado.")
     auditar("ARRANQUE", "Central arrancada",
             datos={"puerto_sockets": socket_port, "kafka": kafka_server, "puerto_web": web_port})
     print("\n--- Estado inicial de estaciones (BD) ---")
@@ -1805,6 +1893,17 @@ if __name__ == "__main__":
 
     # Panel web
     threading.Thread(target=iniciar_panel_web, args=(web_port,), daemon=True).start()
+
+    # Registry con HTTPS propio, solo si hay certificado (python3 generar_certificado.py).
+    # En Railway no hace falta: su dominio ya es HTTPS
+    cert_registry, clave_registry = WM_Registry.rutas_certificado()
+    if cert_registry:
+        puerto_https = int(os.environ.get("WM_REGISTRY_HTTPS_PORT", 8443))
+        threading.Thread(target=WM_Registry.iniciar_https,
+                         args=(puerto_https, cert_registry, clave_registry), daemon=True).start()
+    else:
+        print("[REGISTRY] Sin registry.crt/registry.key: el Registry solo va por el servidor web "
+              "(en Railway ya es HTTPS)")
 
     # Si hay terminal (en local) abrimos el panel de consola. En Railway no hay
     # terminal: entonces Central se queda funcionando solo como servidor

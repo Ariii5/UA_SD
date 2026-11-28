@@ -2,20 +2,42 @@
 #  WM_WS_M.py - Monitor de la estación de riego
 #
 #  El monitor hace dos cosas a la vez, cada una en su hilo:
-#   1. CLIENTE de Central: se registra (ENQ/ACK + REG#id#ubicacion), le manda
+#   1. CLIENTE de Central: se autentica (ENQ/ACK + REG#id#token_cifrado#publica#ip,
+#      y recibe CLAVE#<su clave simétrica cifrada con nuestra pública>), le manda
 #      un PING cada 2 s para que sepa que seguimos vivos y le avisa de las
 #      averías y de cuando se arreglan (ALERT#RESUELTA). Hay dos averías:
 #      ALERT#FUGA (el engine contesta KO) y ALERT#ENGINE_CAIDO (el engine no
 #      contesta o se desconecta).
 #   2. SERVIDOR para su engine: el engine se conecta a nosotros y cada
 #      segundo le preguntamos HEALTH?. Si contesta KO o no contesta, es avería.
+#   3. MENÚ (Release 2), si se lanza en una terminal:
+#        1 Registrarse en el Registry (por HTTPS): guarda el token y la
+#          clave pública de la Central en datos/
+#        2 Autenticarse en la Central (o volver a autenticarse)
+#        3 Modificar la clave (escribe datos/clave_WS-XX.key, para la prueba del profe)
+#        4 Darse de baja en el Registry
+#        5 Ver el estado de la estación
+#      Sin terminal (en Docker, en segundo plano) no hay menú: se autentica directamente.
+#
+#  Dirección del Registry (variables de entorno):
+#    WM_REGISTRY_URL   p. ej. https://uasd-production-ac6b.up.railway.app  o  https://localhost:8443
+#    WM_REGISTRY_CERT  certificado autofirmado (registry.crt) si el Registry no es el de Railway
+#  Si WM_REGISTRY_URL no está, el menú la pide al registrarse.
 #
 #  Uso: python3 WM_WS_M.py <ip_e> <puerto_e> <puerto_escucha_e> <ip_central> <puerto_central> <id_ws> [ubicacion]
 # ============================================================
 import sys
+import os
 import socket
 import threading
 import time
+import base64
+import requests
+from cryptography.hazmat.primitives import serialization, hashes
+from cryptography.hazmat.primitives.asymmetric import rsa, padding
+
+# Relleno RSA para cifrar: OAEP con SHA-256 (el mismo que usa la Central)
+OAEP = padding.OAEP(mgf=padding.MGF1(algorithm=hashes.SHA256()), algorithm=hashes.SHA256(), label=None)
 
 # Bytes de control del protocolo con Central
 ENQ = b'\x05'   # lo mandamos al conectar para ver si Central nos atiende
@@ -31,6 +53,52 @@ estacion_averiada = False   # True desde que avisamos de una avería hasta que s
 alerta_averia = None        # qué avería mandamos (ALERT#FUGA o ALERT#ENGINE_CAIDO), para repetirla al reconectar
 LATIDO_CENTRAL = 2          # cada cuántos segundos mandamos PING a Central
 lock_envio_central = threading.Lock()   # para que dos hilos no escriban a la vez en el socket
+
+# Carpeta de datos de la estación: la misma que usa el Engine (WM_WS/datos, o
+# /app/datos en Docker). Monitor y Engine comparten ahí la clave simétrica
+DIR_DATOS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "datos")
+TIMEOUT_REGISTRY = 10       # segundos máximos esperando al Registry
+
+
+def ruta_token(ws_id):
+    return os.path.join(DIR_DATOS, f"token_{ws_id}.txt")
+
+
+def ruta_clave(ws_id):
+    return os.path.join(DIR_DATOS, f"clave_{ws_id}.key")
+
+
+def ruta_publica_central():
+    return os.path.join(DIR_DATOS, "central_publica.pem")
+
+
+# La guía dice datos/monitor_privada.pem. Le añadimos el id de la estación
+# porque en local varias estaciones comparten la carpeta datos/ (en Docker
+# cada una tiene su volumen) y así cada una tiene de verdad su propio par
+def ruta_privada_monitor(ws_id):
+    return os.path.join(DIR_DATOS, f"monitor_privada_{ws_id}.pem")
+
+
+# Guarda texto en un fichero. Si es secreto (token, clave privada, clave
+# simétrica) se crea con permisos 600: solo lo puede leer su dueño
+def escribir_fichero(ruta, contenido, secreto=False):
+    os.makedirs(DIR_DATOS, exist_ok=True)
+    datos = contenido.encode("utf-8") if isinstance(contenido, str) else contenido
+    if secreto:
+        descriptor = os.open(ruta, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(descriptor, "wb") as f:
+            f.write(datos)
+    else:
+        with open(ruta, "wb") as f:
+            f.write(datos)
+
+
+def leer_fichero(ruta):
+    try:
+        with open(ruta, "r", encoding="utf-8") as f:
+            return f.read().strip()
+    except FileNotFoundError:
+        return None
 
 
 
@@ -157,10 +225,70 @@ def start_engine_server(listen_port, ws_id):
 
 #Cliente de Central
 
-#Conecta con Central, hace el saludo ENQ/ACK y se registra con REG#id#ubicacion.
-# Devuelve el socket si todo va bien, o None si algo falla
+# IP de este equipo (la de la tarjeta por la que saldría a internet). La
+# mandamos al autenticarnos porque en Railway la Central nos ve con la IP de
+# su proxy. Dentro de Docker sería la del contenedor: se puede fijar con WS_IP
+def mi_ip():
+    if os.environ.get("WS_IP"):
+        return os.environ["WS_IP"]
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("8.8.8.8", 80))   # en UDP no se envía nada: solo elige la tarjeta
+        ip = s.getsockname()[0]
+        s.close()
+        return ip
+    except OSError:
+        return "127.0.0.1"
+
+
+# Lee del socket hasta el primer "\n" (la trama CLAVE# puede llegar en varios
+# trozos). Devuelve (línea, lo que haya llegado detrás)
+def leer_linea(sock, buffer=b""):
+    while b"\n" not in buffer:
+        trozo = sock.recv(4096)
+        if not trozo:
+            raise ConnectionError("Central cerró la conexión")
+        buffer += trozo
+    linea, resto = buffer.split(b"\n", 1)
+    return linea.decode("utf-8", "replace").strip(), resto
+
+
+# Monta la trama de autenticación REG#id#token_cifrado#publica_monitor#ip.
+# Devuelve None si falta algo (no nos hemos registrado)
+def trama_autenticacion(ws_id):
+    token = leer_fichero(ruta_token(ws_id))
+    pem_central = leer_fichero(ruta_publica_central())
+    if not token or not pem_central:
+        return None
+    publica_central = serialization.load_pem_public_key(pem_central.encode("utf-8"))
+    # El token va cifrado con la clave pública de la Central: si alguien escucha
+    # la conexión no lo puede leer (solo la privada de la Central lo descifra)
+    token_cifrado = base64.b64encode(publica_central.encrypt(token.encode("utf-8"), OAEP)).decode("ascii")
+    # Nuestra pública, para que la Central nos mande la clave cifrada. El PEM
+    # tiene saltos de línea, así que va en base64 (si no, partiría la trama)
+    publica = base64.b64encode(publica_monitor_pem(ws_id).encode("utf-8")).decode("ascii")
+    return f"REG#{ws_id}#{token_cifrado}#{publica}#{mi_ip()}\n"
+
+
+# Recibe CLAVE#<clave cifrada en base64>, la descifra con nuestra privada y la
+# guarda en datos/clave_WS-XX.key (la leerá también el Engine)
+def guardar_clave_recibida(ws_id, linea):
+    if not linea.startswith("CLAVE#"):
+        raise ValueError(f"se esperaba CLAVE#..., ha llegado {linea[:30]!r}")
+    cifrada = base64.b64decode(linea[len("CLAVE#"):])
+    clave = cargar_privada_monitor(ws_id).decrypt(cifrada, OAEP)
+    escribir_fichero(ruta_clave(ws_id), clave, secreto=True)
+
+
+#Conecta con Central, hace el saludo ENQ/ACK y se autentica con su token.
+# Devuelve (socket, resto) si todo va bien; None si falla y hay que reintentar;
+# o "SIN_REGISTRO" si no tenemos token (no tiene sentido reintentar)
 def connect_to_central(central_ip, central_port, ws_id, ubicacion):
     global sock_central_global
+    trama = trama_autenticacion(ws_id)
+    if trama is None:
+        print(f"[{ws_id} - CLIENTE] No hay token: primero hay que registrarse en el Registry (opción 1).")
+        return "SIN_REGISTRO"
     print(f"[{ws_id} - CLIENTE] Conectando con Central en {central_ip}:{central_port}...")
     try:
         client_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM) #por red y tcp
@@ -170,28 +298,30 @@ def connect_to_central(central_ip, central_port, ws_id, ubicacion):
 
         #1. Saludo
         client_sock.sendall(ENQ)
-        response = client_sock.recv(1024)
+        response = client_sock.recv(1)
         if response != ACK:
             print(f"[{ws_id} - CLIENTE] Central rechazó el apretón de manos inicial ({response}).")
             client_sock.close()
             return None
 
-        #2. Registro con nuestro id y ubicación
-        print(f"[{ws_id} - CLIENTE] ¡<ACK> recibido de WM_Central! Enviando registro de autenticación...")
-        trama_registro = f"REG#{ws_id}#{ubicacion}".encode('utf-8')
-        client_sock.sendall(trama_registro)
+        #2. Autenticación con el token cifrado y nuestra clave pública
+        print(f"[{ws_id} - CLIENTE] ¡<ACK> recibido de WM_Central! Enviando autenticación (token cifrado)...")
+        client_sock.sendall(trama.encode("utf-8"))
 
-        reg_response = client_sock.recv(1024)
-        if reg_response == ACK:
-            print(f"[{ws_id} - CLIENTE] ¡Autenticación OK! Estación registrada en Central como DISPONIBLE.")
-            client_sock.settimeout(None)   #ya registrados: a partir de aquí esperamos sin límite
-                                    #si no se pone el none, mantiene el timeout de 5 seg
-            sock_central_global = client_sock
-            return client_sock
-        else:
-            print(f"[{ws_id} - CLIENTE] Error: Central rechazó el registro. Comprueba ID y Ubicación en la BD.")
+        reg_response = client_sock.recv(1)
+        if reg_response != ACK:
+            print(f"[{ws_id} - CLIENTE] Error: Central rechazó la autenticación (token incorrecto, "
+                  "estación dada de baja o ya conectada).")
             client_sock.close()
             return None
+
+        #3. Detrás del ACK llega CLAVE#...: nuestra clave simétrica
+        linea, resto = leer_linea(client_sock)
+        guardar_clave_recibida(ws_id, linea)
+        print(f"[{ws_id} - CLIENTE] ¡Autenticación OK! Clave simétrica recibida y guardada en {ruta_clave(ws_id)}")
+        client_sock.settimeout(None)   #ya autenticados: a partir de aquí esperamos sin límite
+        sock_central_global = client_sock
+        return client_sock, resto
 
     except ConnectionRefusedError: #la central no está encendida
         print(f"[{ws_id} - CLIENTE] Error: No se pudo conectar a Central. Comprueba que WM_Central.py esté ejecutándose.")
@@ -219,12 +349,15 @@ REINTENTO_CENTRAL = 3   #segundos entre intentos de reconexión con Central
 #Si Central se cae, lo detectamos aquí y volvemos a intentarlo cada 3 s
 def mantener_conexion_central(central_ip, central_port, ws_id, ubicacion):
     global sock_central_global
-    while True:
-        sock = connect_to_central(central_ip, central_port, ws_id, ubicacion)
-        if sock is None:
+    while not parar_conexion.is_set():   # se para al darse de baja
+        resultado = connect_to_central(central_ip, central_port, ws_id, ubicacion)
+        if resultado == "SIN_REGISTRO":
+            break
+        if resultado is None:
             print(f"[{ws_id} - CLIENTE] Reintentando conexión con Central en {REINTENTO_CENTRAL}s...")
-            time.sleep(REINTENTO_CENTRAL)
+            parar_conexion.wait(REINTENTO_CENTRAL)   # como sleep, pero se corta si nos damos de baja
             continue
+        sock, resto = resultado
 
         print(f"[{ws_id}] Canal con Central abierto y listo. Pulsa Ctrl+C para finalizar.\n")
         if estacion_averiada:
@@ -234,7 +367,7 @@ def mantener_conexion_central(central_ip, central_port, ws_id, ubicacion):
 
         #Escuchamos lo que nos manda Central. Mientras esté viva, recv espera;
         #si se cae, recv devuelve b"" o da error y salimos del bucle
-        buffer = ""
+        buffer = resto.decode("utf-8", "replace")   # por si llegó algo pegado a la clave
         try:
             while True:
                 datos = sock.recv(1024)
@@ -251,6 +384,208 @@ def mantener_conexion_central(central_ip, central_port, ws_id, ubicacion):
         print(f"\n[{ws_id} - CLIENTE] X Conexión con WM_Central perdida.")
         sock_central_global = None   #mientras no haya conexión, avisar_central no intenta enviar
         sock.close()
+    print(f"[{ws_id} - CLIENTE] Ya no se intenta conectar con la Central.")
+
+
+
+#Par RSA del Monitor
+
+# La primera vez genera el par RSA 2048 de esta estación y guarda la privada
+# en datos/. La pública no hace falta guardarla: se saca de la privada.
+# La pública se la mandaremos a la Central al autenticarnos, para que nos
+# envíe la clave simétrica cifrada y solo nosotros la podamos leer
+def asegurar_par_monitor(ws_id):
+    ruta = ruta_privada_monitor(ws_id)
+    if os.path.exists(ruta):
+        return False
+    privada = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    pem = privada.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                serialization.NoEncryption())
+    escribir_fichero(ruta, pem, secreto=True)
+    print(f"[{ws_id} - CLAVES] Par RSA del Monitor creado en {ruta}")
+    return True
+
+
+def cargar_privada_monitor(ws_id):
+    asegurar_par_monitor(ws_id)
+    with open(ruta_privada_monitor(ws_id), "rb") as f:
+        return serialization.load_pem_private_key(f.read(), password=None)
+
+
+# Nuestra clave pública en texto PEM
+def publica_monitor_pem(ws_id):
+    publica = cargar_privada_monitor(ws_id).public_key()
+    return publica.public_bytes(serialization.Encoding.PEM,
+                                serialization.PublicFormat.SubjectPublicKeyInfo).decode("utf-8")
+
+
+
+#Registry (API REST por HTTPS)
+
+registry_url = os.environ.get("WM_REGISTRY_URL", "").rstrip("/")
+
+
+# Dirección del Registry: la de WM_REGISTRY_URL o, si no hay, se pide por teclado
+def obtener_url_registry():
+    global registry_url
+    if not registry_url:
+        registry_url = input("Dirección del Registry (ej. https://localhost:8443): ").strip().rstrip("/")
+    if registry_url.startswith("http://"):
+        print("[REGISTRY] AVISO: la dirección es http://, el token viajaría sin cifrar. Usa https://")
+    return registry_url
+
+
+# Qué certificado se usa para comprobar el del Registry: el autofirmado de
+# WM_REGISTRY_CERT, o los normales del sistema (el de Railway es de verdad).
+# Nunca verify=False: entonces cualquiera podría hacerse pasar por el Registry
+def verificacion_https():
+    return os.environ.get("WM_REGISTRY_CERT") or True
+
+
+# Hace la petición al Registry y devuelve (codigo, json) o (None, texto del error)
+def peticion_registry(metodo, ruta, cuerpo=None):
+    url = obtener_url_registry() + ruta
+    try:
+        r = requests.request(metodo, url, json=cuerpo, timeout=TIMEOUT_REGISTRY, verify=verificacion_https())
+    except requests.exceptions.SSLError:
+        return None, ("No se puede verificar el certificado del Registry. Si es el autofirmado, "
+                      "pon WM_REGISTRY_CERT con la ruta de registry.crt")
+    except requests.exceptions.RequestException as e:
+        return None, f"No se pudo conectar con el Registry en {url} ({type(e).__name__})"
+    try:
+        return r.status_code, r.json()
+    except ValueError:
+        return r.status_code, {"error": r.text[:200]}
+
+
+# Opción 1: registrarse. Guarda el token (secreto) y la clave pública de la Central
+def registrarse(ws_id, ubicacion):
+    codigo, datos = peticion_registry("POST", "/registry/estaciones", {"id": ws_id, "ubicacion": ubicacion})
+    if codigo is None:
+        print(f"[{ws_id} - REGISTRY] {datos}")
+    elif codigo == 201:
+        escribir_fichero(ruta_token(ws_id), datos["token"], secreto=True)
+        escribir_fichero(ruta_publica_central(), datos["clave_publica_central"])
+        print(f"[{ws_id} - REGISTRY] Registrada en el Registry como {ws_id} ({ubicacion}).")
+        print(f"[{ws_id} - REGISTRY] Token guardado en {ruta_token(ws_id)}")
+        print(f"[{ws_id} - REGISTRY] Clave pública de la Central guardada en {ruta_publica_central()}")
+    elif codigo == 409:
+        print(f"[{ws_id} - REGISTRY] {ws_id} ya está registrada. Si has perdido el token, "
+              "date de baja (opción 4) y vuelve a registrarte.")
+    else:
+        print(f"[{ws_id} - REGISTRY] El Registry ha contestado {codigo}: {datos.get('error', datos)}")
+
+
+# Opción 4: darse de baja. Borra el token (ya no vale) y deja de conectarse a la Central
+def darse_de_baja(ws_id):
+    # Antes de pedir la baja dejamos de reintentar la conexión: al darnos de baja
+    # la Central nos echa, y no queremos que el bucle vuelva a llamar a su puerta
+    parar_conexion.set()
+    codigo, datos = peticion_registry("DELETE", f"/registry/estaciones/{ws_id}")
+    if codigo is None or codigo not in (200, 404):
+        parar_conexion.clear()   # no se ha dado de baja: todo sigue como estaba
+        print(f"[{ws_id} - REGISTRY] " + (datos if codigo is None
+              else f"El Registry ha contestado {codigo}: {datos.get('error', datos)}"))
+        return
+    if codigo == 200:
+        print(f"[{ws_id} - REGISTRY] {ws_id} dada de baja. Ya no puede autenticarse en la Central.")
+    else:
+        print(f"[{ws_id} - REGISTRY] {ws_id} no estaba registrada.")
+    for ruta in (ruta_token(ws_id), ruta_clave(ws_id)):
+        if os.path.exists(ruta):
+            os.remove(ruta)
+    detener_conexion()
+
+
+# Opción 3: modificar la clave a mano (para la prueba del profe: con una clave
+# mala los mensajes cifrados no se podrán descifrar)
+def modificar_clave(ws_id):
+    texto = input("Nueva clave (texto): ").strip()
+    if not texto:
+        print("No se ha cambiado nada.")
+        return
+    escribir_fichero(ruta_clave(ws_id), texto, secreto=True)
+    print(f"[{ws_id} - CLAVES] Clave escrita en {ruta_clave(ws_id)}")
+
+
+# Opción 5: resumen de cómo está la estación
+def ver_estado(ws_id):
+    def si_no(v):
+        return "sí" if v else "no"
+    print(f"\n  Estación:            {ws_id}")
+    print(f"  Registry:            {registry_url or '(sin configurar)'}")
+    print(f"  Token guardado:      {si_no(os.path.exists(ruta_token(ws_id)))}")
+    print(f"  Pública de Central:  {si_no(os.path.exists(ruta_publica_central()))}")
+    print(f"  Par RSA del Monitor: {si_no(os.path.exists(ruta_privada_monitor(ws_id)))}")
+    print(f"  Clave simétrica:     {si_no(os.path.exists(ruta_clave(ws_id)))}")
+    print(f"  Conectado a Central: {si_no(sock_central_global is not None)}\n")
+
+
+
+#Conexión con la Central en su propio hilo (la arranca la opción 2)
+
+hilo_conexion = None
+parar_conexion = threading.Event()   # se activa al darse de baja: deja de reintentar
+
+
+# Opción 2: autenticarse. Si ya hay conexión, la cierra y el bucle vuelve a
+# conectar y a autenticarse (así se obtiene una clave nueva)
+def iniciar_autenticacion(ip_central, puerto_central, ws_id, ubicacion):
+    global hilo_conexion
+    if hilo_conexion and hilo_conexion.is_alive():
+        print(f"[{ws_id} - CLIENTE] Volviendo a autenticarse...")
+        cerrar_socket_central()
+        return
+    parar_conexion.clear()
+    hilo_conexion = threading.Thread(target=mantener_conexion_central,
+                                     args=(ip_central, puerto_central, ws_id, ubicacion), daemon=True)
+    hilo_conexion.start()
+
+
+def cerrar_socket_central():
+    sock = sock_central_global
+    if sock:
+        try:
+            sock.shutdown(socket.SHUT_RDWR)   # el recv del bucle termina y vuelve a conectar
+        except OSError:
+            pass
+
+
+def detener_conexion():
+    parar_conexion.set()
+    cerrar_socket_central()
+
+
+MENU = """
+------------------- MENÚ DEL MONITOR -------------------
+  1 Registrarse en el Registry
+  2 Autenticarse en la Central (o volver a autenticarse)
+  3 Modificar clave
+  4 Darse de baja en el Registry
+  5 Ver estado
+  0 Salir
+--------------------------------------------------------"""
+
+
+def menu(ip_central, puerto_central, ws_id, ubicacion):
+    while True:
+        print(MENU)
+        opcion = input("Opción: ").strip()
+        if opcion == "1":
+            registrarse(ws_id, ubicacion)
+        elif opcion == "2":
+            iniciar_autenticacion(ip_central, puerto_central, ws_id, ubicacion)
+        elif opcion == "3":
+            modificar_clave(ws_id)
+        elif opcion == "4":
+            darse_de_baja(ws_id)
+        elif opcion == "5":
+            ver_estado(ws_id)
+        elif opcion == "0":
+            return
+        elif opcion:
+            print("Opción no válida.")
+        time.sleep(0.3)   # para que los mensajes de los otros hilos salgan antes del menú
 
 
 
@@ -286,10 +621,23 @@ if __name__ == "__main__":
     #Hilo 2: latido hacia Central
     threading.Thread(target=enviar_latidos, daemon=True).start()
 
-    #Hilo principal: conexión con Central (se reconecta sola si Central se cae)
+    #Par RSA de esta estación (solo se crea la primera vez)
+    asegurar_par_monitor(ws_id)
+
     try:
-        mantener_conexion_central(ip_central, puerto_central, ws_id, ubicacion)
-    except KeyboardInterrupt:
-        print(f"\n[{ws_id}] Monitor detenido manualmente.")
-        if sock_central_global:
-            sock_central_global.close()
+        if sys.stdin and sys.stdin.isatty():
+            #Con terminal: menú. La conexión con Central va en su hilo (opción 2)
+            menu(ip_central, puerto_central, ws_id, ubicacion)
+        else:
+            #Sin terminal (Docker, segundo plano): si no tenemos token y está
+            #WM_REGISTRY_URL, nos registramos; luego nos autenticamos y el hilo
+            #principal se queda esperando (se reconecta solo si Central se cae)
+            if not os.path.exists(ruta_token(ws_id)) and registry_url:
+                registrarse(ws_id, ubicacion)
+            iniciar_autenticacion(ip_central, puerto_central, ws_id, ubicacion)
+            while True:
+                time.sleep(3600)
+    except (KeyboardInterrupt, EOFError):
+        pass
+    print(f"\n[{ws_id}] Monitor detenido.")
+    detener_conexion()

@@ -51,6 +51,17 @@ def init_db():
     except sqlite3.OperationalError:
         pass   # la columna ya existía
 
+    # Columnas para el token de cada estación (Release 2). NUNCA se guarda el
+    # token: solo una sal aleatoria y el hash del token con esa sal, en hex.
+    # Con el hash se puede comprobar un token, pero no sacar el token
+    # Columna clave: la clave simétrica (Fernet) que la Central da a la estación
+    # cada vez que se autentica. Se usa para cifrar todos sus mensajes
+    for columna in ("sal", "hash_token", "clave"):
+        try:
+            cursor.execute(f"ALTER TABLE estaciones ADD COLUMN {columna} TEXT")
+        except sqlite3.OperationalError:
+            pass   # la columna ya existía
+
     # Tabla de operarios
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS operarios (
@@ -67,7 +78,9 @@ def init_db():
         ("WS-04", "North Roundabout", "DESCONECTADA")
     ]
     cursor.executemany(
-        "INSERT OR IGNORE INTO estaciones (id, ubicacion, estado) VALUES (?, ?, ?)",
+        # registrada = 0: en la Release 2 las estaciones tienen que darse de alta
+        # en el Registry para obtener su token; hasta entonces no pueden autenticarse
+        "INSERT OR IGNORE INTO estaciones (id, ubicacion, estado, registrada) VALUES (?, ?, ?, 0)",
         estaciones_iniciales
     )
 
@@ -84,6 +97,11 @@ def init_db():
     # Al arrancar, Central no sabe cómo está ninguna estación hasta que su
     # monitor se conecte, así que todas empiezan en DESCONECTADA (gris)
     cursor.execute("UPDATE estaciones SET estado = 'DESCONECTADA'")
+
+    # Las estaciones que se dieron de alta antes de la Release 2 no tienen token:
+    # no podrían autenticarse nunca. Se marcan como no registradas para que
+    # puedan registrarse en el Registry y obtener uno
+    cursor.execute("UPDATE estaciones SET registrada = 0 WHERE hash_token IS NULL")
 
     conn.commit()
     conn.close()
@@ -184,7 +202,8 @@ def alta_estacion(ws_id, ubicacion):
         cursor.execute("UPDATE estaciones SET ubicacion = ? WHERE id = ?", (ubicacion, ws_id))
         resultado = "actualizada"
     else:
-        cursor.execute("INSERT INTO estaciones (id, ubicacion, estado) VALUES (?, ?, 'DESCONECTADA')",
+        # Se crea sin registrar: para autenticarse tendrá que darse de alta en el Registry
+        cursor.execute("INSERT INTO estaciones (id, ubicacion, estado, registrada) VALUES (?, ?, 'DESCONECTADA', 0)",
                        (ws_id, ubicacion))
         resultado = "creada"
     conn.commit()
@@ -223,26 +242,26 @@ def get_litros_totales():
 #  Registry: alta, consulta y baja de estaciones
 # ------------------------------------------------------------
 
-# Alta de una estación en el Registry. Devuelve:
+# Alta de una estación en el Registry. Guarda la sal y el hash del token (en hex). Devuelve:
 #   "creada"        -> no existía y se ha creado (DESCONECTADA hasta que se conecte)
 #   "reactivada"    -> existía pero estaba dada de baja; vuelve a estar registrada
 #   "ya_registrada" -> ya estaba registrada: no se toca nada
 # No se lee primero y luego se escribe, porque si llegan dos altas iguales a la
 # vez las dos verían "no existe". Se intenta directamente y se mira el resultado
-def registrar_estacion(ws_id, ubicacion):
+def registrar_estacion(ws_id, ubicacion, sal_hex, hash_hex):
     conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
-    # 1. Si existe dada de baja, se reactiva (con la ubicación nueva)
-    cursor.execute("UPDATE estaciones SET registrada = 1, ubicacion = ? WHERE id = ? AND registrada = 0",
-                   (ubicacion, ws_id))
+    # 1. Si existe dada de baja (o sin token), se reactiva con la ubicación nueva y un token nuevo
+    cursor.execute("UPDATE estaciones SET registrada = 1, ubicacion = ?, sal = ?, hash_token = ?, clave = NULL "
+                   "WHERE id = ? AND (registrada = 0 OR hash_token IS NULL)", (ubicacion, sal_hex, hash_hex, ws_id))
     if cursor.rowcount == 1:
         resultado = "reactivada"
     else:
         # 2. Si no, se intenta crear. Si ya existe, el id es PRIMARY KEY y
         #    SQLite da IntegrityError: entonces es que ya estaba registrada
         try:
-            cursor.execute("INSERT INTO estaciones (id, ubicacion, estado, registrada) "
-                           "VALUES (?, ?, 'DESCONECTADA', 1)", (ws_id, ubicacion))
+            cursor.execute("INSERT INTO estaciones (id, ubicacion, estado, registrada, sal, hash_token) "
+                           "VALUES (?, ?, 'DESCONECTADA', 1, ?, ?)", (ws_id, ubicacion, sal_hex, hash_hex))
             resultado = "creada"
         except sqlite3.IntegrityError:
             resultado = "ya_registrada"
@@ -263,13 +282,48 @@ def get_registro_estacion(ws_id):
     return (fila[0], fila[1], bool(fila[2]))
 
 
+# Sal y hash del token de una estación registrada: (sal_hex, hash_hex), o None si
+# no está registrada o no tiene token (las que entraron antes de la Release 2)
+def get_hash_token(ws_id):
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    cursor.execute("SELECT sal, hash_token FROM estaciones WHERE id = ? AND registrada = 1", (ws_id,))
+    fila = cursor.fetchone()
+    conn.close()
+    if not fila or not fila[0] or not fila[1]:
+        return None
+    return fila[0], fila[1]
+
+
+# Guarda la clave simétrica de una estación (o None para borrarla)
+def guardar_clave_ws(ws_id, clave):
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    cursor.execute("UPDATE estaciones SET clave = ? WHERE id = ?", (clave, ws_id))
+    conn.commit()
+    conn.close()
+
+
+# La clave simétrica de una estación (texto Fernet), o None si no tiene.
+# La usa el resto de la Central para cifrar y descifrar sus mensajes
+def obtener_clave_ws(ws_id):
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    cursor.execute("SELECT clave FROM estaciones WHERE id = ? AND registrada = 1", (ws_id,))
+    fila = cursor.fetchone()
+    conn.close()
+    return fila[0] if fila and fila[0] else None
+
+
 # Baja en el Registry. No borra la fila (así se conservan sus litros y su
 # historia): solo la marca como no registrada. True si se ha dado de baja,
 # False si no existía o ya estaba de baja
 def baja_estacion(ws_id):
     conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
-    cursor.execute("UPDATE estaciones SET registrada = 0 WHERE id = ? AND registrada = 1", (ws_id,))
+    # Se borra también el hash: ese token ya no vale para nada aunque alguien lo tenga
+    cursor.execute("UPDATE estaciones SET registrada = 0, sal = NULL, hash_token = NULL, clave = NULL "
+                   "WHERE id = ? AND registrada = 1", (ws_id,))
     hecho = cursor.rowcount == 1
     conn.commit()
     conn.close()
