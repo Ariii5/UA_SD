@@ -43,6 +43,7 @@ import WM_Registry
 import claves_central
 import ipaddress
 from cryptography.fernet import Fernet
+from cifrado import cifrar, descifrar
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding
 import logging
@@ -187,6 +188,9 @@ def procesar_trama_monitor(ws_id, texto, ip="-"):
             # Si estaba bloqueada antes de la avería, vuelve a naranja; si no, a verde
             if ws_id in bloqueadas_con_averia:
                 bloqueadas_con_averia.discard(ws_id)
+                nuevo = "FUERA DE SERVICIO"
+            elif ws_id in alertas_clima:   #con alerta de clima no puede volver a regar
+                fuera_por_clima.add(ws_id)
                 nuevo = "FUERA DE SERVICIO"
             else:
                 nuevo = "DISPONIBLE"
@@ -348,9 +352,16 @@ def handle_monitor_client(client_socket, client_address):
         clave = Fernet.generate_key()
         guardar_clave_ws(ws_id, clave.decode("ascii"))
         clave_cifrada = base64.b64encode(publica_monitor.encrypt(clave, OAEP)).decode("ascii")
-        actualizar_estado_estacion(ws_id, "DISPONIBLE")
+        estaciones_clave_mala.pop(ws_id, None)   #clave nueva: lo que pasara con la vieja ya no cuenta
+        #si vuelve con una alerta de clima puesta, se queda fuera de servicio
+        if ws_id in alertas_clima:
+            fuera_por_clima.add(ws_id)
+            estado_inicial = "FUERA DE SERVICIO"
+        else:
+            estado_inicial = "DISPONIBLE"
+        actualizar_estado_estacion(ws_id, estado_inicial)
         client_socket.sendall(ACK + f"CLAVE#{clave_cifrada}\n".encode("utf-8"))
-        print(f"[CENTRAL] Estación {ws_id} autenticada con éxito -> Estado: DISPONIBLE (clave enviada)")
+        print(f"[CENTRAL] Estación {ws_id} autenticada con éxito -> Estado: {estado_inicial} (clave enviada)")
         auditar("AUTH_OK", f"{ws_id} autenticada", quien=ws_id, ip=ip,
                 datos={"ip_conexion": ip_conexion, "clave_nueva": True})
 
@@ -447,6 +458,17 @@ TIMEOUT_FO = 6   #segundos sin LATIDO_FO para dar un operario por caído
 lock_operarios = threading.Lock()
 operarios_vivos = {}
 
+#Clima que manda WM_W: alertas_clima = {ws_id: {motivo, temperatura, ciudad}}
+#y clima = {ws_id: lo último que ha dicho WM_W de esa estación}
+lock_clima = threading.Lock()
+alertas_clima = {}
+clima = {}
+fuera_por_clima = set()   #las que hemos puesto en FUERA DE SERVICIO por el clima (no por el admin)
+clima_manual = {}         #temperatura puesta a mano desde el Front: {ws_id: temperatura}
+
+#Estaciones de las que llegan mensajes que no se pueden descifrar: {ws_id: estado que tenían antes}
+estaciones_clave_mala = {}
+
 
 # Publica un mensaje en Kafka con la hora y espera a que salga
 def enviar(topic, mensaje, clave):
@@ -455,12 +477,89 @@ def enviar(topic, mensaje, clave):
     producer.flush(timeout=5)
 
 
+#Clave de cifrado de una estación: la que le dio la Central al autenticarse
+#(obtener_clave_ws). Para probar sin estaciones autenticadas, la variable de
+#entorno WM_CLAVE_PRUEBA. Nunca va en el código
+def clave_estacion(ws_id):
+    return obtener_clave_ws(ws_id) or os.environ.get("WM_CLAVE_PRUEBA")
+
+
+#Manda un mensaje cifrado con la clave de la estación, dentro de un sobre
+#{"ws_id", "cifrado"}. La hora se pone ANTES de cifrar para que el Engine
+#pueda comprobar si la orden es vieja. Devuelve False si la estación no tiene clave
+def enviar_cifrado(topic, ws_id, mensaje):
+    clave = clave_estacion(ws_id)
+    if not clave:
+        print(f"[CENTRAL-RIEGO] {ws_id} no tiene clave de cifrado: no se le puede mandar nada.")
+        return False
+    mensaje["ws_id"] = ws_id
+    mensaje["ts"] = time.time()
+    producer.send(topic, key=ws_id, value={"ws_id": ws_id, "cifrado": cifrar(clave, mensaje)})
+    producer.flush(timeout=5)
+    return True
+
+
+#Abre el sobre de un mensaje que llega por Kafka. Devuelve el mensaje, o
+#None si hay que ignorarlo. Lo de los operarios no va cifrado; lo de los
+#Engines sí, y si no se puede descifrar es que la clave no es la buena
+def abrir_sobre(topic, m):
+    if "cifrado" not in m:
+        #Un Engine siempre cifra: si llega telemetría o un riego manual sin
+        #cifrar, alguien se está haciendo pasar por una estación
+        if topic == TOPIC_TELEMETRIA or str(m.get("op_id", "")).startswith("MANUAL-"):
+            print(f"[CENTRAL-RIEGO] Ignorado un mensaje de estación sin cifrar: {m.get('tipo')} de {m.get('ws_id')}")
+            auditar("MENSAJE_NO_DESCIFRABLE", f"Mensaje sin cifrar de {m.get('ws_id')} ignorado",
+                    nivel="AVISO", quien=str(m.get("ws_id")), datos={"tipo": m.get("tipo")})
+            return None
+        return m
+    ws_id = m.get("ws_id")
+    datos = descifrar(clave_estacion(ws_id), m["cifrado"])
+    if datos is None or datos.get("ws_id") != ws_id:
+        clave_incorrecta(ws_id)
+        return None
+    clave_correcta(ws_id)
+    return datos
+
+
+#Llega algo de una estación que no se puede descifrar: se ignora, se apunta
+#y la estación pasa a FUERA DE SERVICIO (solo la primera vez).
+#La usa también el socket con el Monitor
+def clave_incorrecta(ws_id):
+    estado = get_estado_estacion(ws_id)
+    if estado is None or ws_id in estaciones_clave_mala:
+        return   #no existe (alguien inventándose un ws_id) o ya estaba apuntada
+    estaciones_clave_mala[ws_id] = estado
+    auditar("MENSAJE_NO_DESCIFRABLE",
+            f"Mensaje de {ws_id} que no se puede descifrar: clave incorrecta. Estación fuera de servicio",
+            nivel="AVISO", quien=ws_id, datos={"estado_anterior": estado})
+    if estado not in ("DESCONECTADA", "AVERIADA"):
+        actualizar_estado_estacion(ws_id, "FUERA DE SERVICIO")
+
+
+#Vuelve a llegar algo bien cifrado de una estación que tenía la clave mal:
+#vuelve al estado de antes sin reiniciar nada
+def clave_correcta(ws_id):
+    if ws_id not in estaciones_clave_mala:
+        return
+    anterior = estaciones_clave_mala.pop(ws_id)
+    if get_estado_estacion(ws_id) == "FUERA DE SERVICIO":
+        if ws_id in alertas_clima:
+            fuera_por_clima.add(ws_id)
+        elif anterior in ("DISPONIBLE", "REGANDO"):
+            actualizar_estado_estacion(ws_id, "DISPONIBLE")
+    auditar("CLAVE_CORRECTA", f"{ws_id} vuelve a cifrar con la clave correcta", quien=ws_id)
+
+
 # Manda un mensaje al operario que hizo la petición 'sol'
+#Si la petición es un riego manual de una estación, la respuesta va cifrada
 def responder_operario(tipo, sol, mensaje, **extra):
     datos = {"tipo": tipo, "op_id": sol.get("op_id"), "req_id": sol.get("req_id"),
              "ws_id": sol.get("ws_id"), "mensaje": mensaje}
     datos.update(extra)
-    enviar(TOPIC_RESPUESTAS, datos, clave=sol.get("op_id"))
+    if str(sol.get("op_id")).startswith("MANUAL-"):
+        enviar_cifrado(TOPIC_RESPUESTAS, sol.get("ws_id"), datos)
+    else:
+        enviar(TOPIC_RESPUESTAS, datos, clave=sol.get("op_id"))
 
 
 def denegar(sol, motivo):
@@ -492,6 +591,12 @@ def procesar_solicitud(sol):
     estado = get_estado_estacion(ws_id)
     if estado is None:
         return denegar(sol, f"La estación {ws_id} no existe")
+    with lock_clima:
+        alerta = alertas_clima.get(ws_id)
+    if alerta:
+        return denegar(sol, f"Alerta de clima en {ws_id}: {alerta.get('motivo')}. No se puede regar")
+    if not clave_estacion(ws_id):
+        return denegar(sol, f"La estación {ws_id} no tiene clave de cifrado (no se ha autenticado)")
     with lock_riegos:
         if ws_id in pendientes or ws_id in activos:
             return denegar(sol, f"La estación {ws_id} ya está ocupada con otro riego")
@@ -501,12 +606,11 @@ def procesar_solicitud(sol):
         pendientes[ws_id] = {"enviado": time.time(), "sol": sol}
 
     responder_operario("INFO", sol, f"{ws_id} disponible. Solicitando apertura de la electroválvula...")
-    enviar(TOPIC_ORDENES, {"tipo": "ABRIR", "ws_id": ws_id, "op_id": op_id,
-                           "req_id": sol.get("req_id"),
-                           "duracion": int(sol.get("duracion", 10))}, clave=ws_id)
+    enviar_cifrado(TOPIC_ORDENES, ws_id, {"tipo": "ABRIR", "op_id": op_id,
+                                          "req_id": sol.get("req_id"),
+                                          "duracion": int(sol.get("duracion", 10))})
 
 
-# El operario quiere ver todas las estaciones y su estado
 #Un operario que acaba de arrancar pregunta si tiene riegos en marcha,
 #para volver a enseñar su telemetría
 def procesar_mis_riegos(sol):
@@ -526,6 +630,7 @@ def latido_operario(m):
         auditar("FO_CONECTADO", f"El operario {op_id} está conectado", quien=op_id, ip=m.get("ip", "-"))
 
 
+# El operario quiere ver todas las estaciones y su estado
 def procesar_listado(sol):
     estaciones = [{"ws_id": e[0], "ubicacion": e[1], "estado": e[2]} for e in get_estaciones()]
     responder_operario("LISTADO", sol, "Estado de las estaciones", estaciones=estaciones)
@@ -616,6 +721,14 @@ def procesar_evento_ws(ev):
         # Ha terminado porque se ha caído el monitor
         elif motivo=="MONITOR_CAIDO":
             actualizar_estado_estacion(ws_id, "DESCONECTADA")
+
+        #Llegó una alerta de clima mientras regaba: el riego ha acabado con
+        #normalidad y ahora pasa a FUERA DE SERVICIO
+        elif ws_id in alertas_clima:
+            fuera_por_clima.add(ws_id)
+            actualizar_estado_estacion(ws_id, "FUERA DE SERVICIO")
+            notificar_monitor(ws_id, "ORDEN#BLOQUEAR")
+            print(f"[CENTRAL-CLIMA] {ws_id} ha terminado su riego y pasa a FUERA DE SERVICIO por la alerta de clima.")
 
         # Fin normal (tiempo límite o parada manual): vuelve a DISPONIBLE
         elif estado_actual == "REGANDO":
@@ -737,7 +850,9 @@ def bucle_kafka(broker):
     consumer.subscribe([TOPIC_SOLICITUDES, TOPIC_TELEMETRIA])
     for msg in saltar_mensajes_antiguos(consumer):
         try:
-            procesar_evento_ws(msg.value)
+            m = abrir_sobre(msg.topic, msg.value)
+            if m:
+                procesar_evento_ws(m)
         except Exception as e:
             print(f"[CENTRAL-RIEGO] Error procesando {msg.value}: {e}")
             auditar_error("bucle_kafka", e, datos={"mensaje": msg.value})
@@ -754,6 +869,9 @@ def bucle_kafka(broker):
             for msg in registros:
                 m = msg.value
                 try:
+                    m = abrir_sobre(msg.topic, m)   #descifra lo que viene de los Engines
+                    if m is None:
+                        continue
                     if msg.topic == TOPIC_SOLICITUDES:
                         if m.get("tipo") == "SOLICITUD":
                             procesar_solicitud(m)
@@ -930,6 +1048,9 @@ def admin_activar_estacion(ws_id: str):
         if estado != "FUERA DE SERVICIO":
             rechazadas.append(f"{target} ({estado or 'no existe'})")
             continue
+        if target in alertas_clima:   #con alerta de clima no se puede activar
+            rechazadas.append(f"{target} (alerta de clima)")
+            continue
 
         bloqueadas_con_averia.discard(target)
         actualizar_estado_estacion(target, "DISPONIBLE")
@@ -948,7 +1069,7 @@ def admin_activar_estacion(ws_id: str):
 
 # Le dice al engine que cierre la válvula (por ejemplo, al bloquear la estación)
 def ordenar_cierre(ws_id, motivo="ORDEN_CENTRAL"):
-    enviar(TOPIC_ORDENES, {"tipo": "CERRAR", "ws_id": ws_id, "motivo": motivo}, clave=ws_id)
+    enviar_cifrado(TOPIC_ORDENES, ws_id, {"tipo": "CERRAR", "motivo": motivo})
 
 
 # Parar: corta el riego de una estación (o de todas con "all").
@@ -983,6 +1104,89 @@ def admin_parar_riego(ws_id: str):
     if rechazadas:
         resultado.append(f"No se paran (no están regando): {', '.join(rechazadas)}.")
     return "[ADMIN] " + " ".join(resultado)
+
+
+# ============================================================
+#  CLIMA (WM_W avisa por API_Central, o el admin pone la temperatura a mano)
+#  Con alerta (helada o lluvia) la estación no puede regar. Si estaba
+#  regando, el riego acaba con normalidad y después pasa a FUERA DE SERVICIO
+# ============================================================
+
+def poner_alerta_clima(ws_id, datos, quien="WM_W", ip="-"):
+    with lock_clima:
+        nueva = alertas_clima.get(ws_id) != {"motivo": datos.get("motivo"), "temperatura": datos.get("temperatura"),
+                                             "ciudad": datos.get("ciudad")}
+        ya_tenia = ws_id in alertas_clima
+        alertas_clima[ws_id] = {"motivo": datos.get("motivo"), "temperatura": datos.get("temperatura"),
+                                "ciudad": datos.get("ciudad")}
+    if ya_tenia:
+        return f"[CLIMA] {ws_id} ya tenía alerta de clima." if not nueva else f"[CLIMA] Alerta de {ws_id} actualizada."
+    auditar("ALERTA_CLIMA", f"Alerta de clima en {ws_id} ({datos.get('ciudad')}): {datos.get('motivo')}, "
+            f"{datos.get('temperatura')} grados", nivel="AVISO", quien=quien, ip=ip, datos=datos)
+    with lock_riegos:
+        regando = ws_id in activos or ws_id in pendientes
+    if regando:
+        return f"[CLIMA] {ws_id} está regando: pasará a FUERA DE SERVICIO al terminar."
+    if get_estado_estacion(ws_id) == "DISPONIBLE":
+        fuera_por_clima.add(ws_id)
+        actualizar_estado_estacion(ws_id, "FUERA DE SERVICIO")
+        notificar_monitor(ws_id, "ORDEN#BLOQUEAR")
+    return f"[CLIMA] {ws_id} pasa a FUERA DE SERVICIO por el clima."
+
+
+def quitar_alerta_clima(ws_id, quien="WM_W", ip="-"):
+    with lock_clima:
+        alerta = alertas_clima.pop(ws_id, None)
+    if alerta is None:
+        return f"[CLIMA] {ws_id} no tenía alerta de clima."
+    auditar("ALERTA_CLIMA_FIN", f"Fin de la alerta de clima en {ws_id}. Se restaura la estación",
+            quien=quien, ip=ip)
+    #Solo se restaura si la pusimos fuera de servicio por el clima, no si la bloqueó el admin
+    if ws_id in fuera_por_clima:
+        fuera_por_clima.discard(ws_id)
+        if get_estado_estacion(ws_id) == "FUERA DE SERVICIO":
+            actualizar_estado_estacion(ws_id, "DISPONIBLE")
+            notificar_monitor(ws_id, "ORDEN#ACTIVAR")
+    return f"[CLIMA] Alerta de {ws_id} quitada."
+
+
+#WM_W manda en cada vuelta el clima de cada estación (o su error)
+def guardar_clima(ws_id, datos, ip="-"):
+    with lock_clima:
+        anterior = clima.get(ws_id, {})
+        clima[ws_id] = dict(datos, hora=time.strftime("%H:%M:%S"))
+    error = datos.get("error")
+    if error and error != anterior.get("error"):
+        auditar("ERROR", f"WM_W no puede consultar el clima de {ws_id}: {error}", nivel="ERROR",
+                quien="WM_W", ip=ip, datos={"ws_id": ws_id})
+
+
+#Temperatura puesta a mano desde el Front. Mientras esté puesta, lo que
+#mande WM_W de esa estación se ignora
+def poner_clima_manual(ws_id, temperatura, ip="-"):
+    with lock_clima:
+        clima_manual[ws_id] = temperatura
+    auditar("CLIMA_MANUAL", f"Temperatura de {ws_id} puesta a mano: {temperatura} grados",
+            quien="ADMIN", ip=ip, datos={"ws_id": ws_id, "temperatura": temperatura})
+    if temperatura < 0:
+        return poner_alerta_clima(ws_id, {"motivo": "HELADA", "temperatura": temperatura, "ciudad": "(manual)"},
+                                  quien="ADMIN", ip=ip)
+    return quitar_alerta_clima(ws_id, quien="ADMIN", ip=ip)
+
+
+#Se quita la temperatura manual: se vuelve a hacer caso a WM_W, que en su
+#siguiente vuelta (4 s) vuelve a mandar el clima real
+def quitar_clima_manual(ws_id, ip="-"):
+    with lock_clima:
+        temperatura = clima_manual.pop(ws_id, None)
+        alerta = alertas_clima.get(ws_id)
+    if temperatura is None:
+        return f"[CLIMA] {ws_id} no tenía temperatura manual."
+    auditar("CLIMA_MANUAL", f"Temperatura manual de {ws_id} quitada: vuelve el clima real",
+            quien="ADMIN", ip=ip, datos={"ws_id": ws_id})
+    if alerta and alerta.get("ciudad") == "(manual)":
+        quitar_alerta_clima(ws_id, quien="ADMIN", ip=ip)
+    return f"[CLIMA] {ws_id} vuelve al clima real de WM_W."
 
 
 # Datos de los riegos en marcha para pintarlos en los paneles
@@ -1660,14 +1864,24 @@ setInterval(refrescarEventos, 1000);
 
 
 # ============================================================
-#  API_CENTRAL (consultas)
-#  API REST para el Front. Va en el mismo servidor web que el panel (mismo
-#  hilo y mismo puerto), así en Railway no hace falta otro puerto.
-#    GET /estaciones          todas las estaciones
-#    GET /estaciones/{id}     una estación (404 si no existe)
-#    GET /operarios           operarios, si están conectados, su IP y sus riegos
-#    GET /riegos              riegos en curso
-#    GET /eventos?desde=N     eventos de la auditoría con seq mayor que N
+#  API_CENTRAL
+#  API REST para el Front y para WM_W. Va en el mismo servidor web que el
+#  panel (mismo hilo y mismo puerto), así en Railway no hace falta otro puerto.
+#    GET    /estaciones          todas las estaciones
+#    GET    /estaciones/{id}     una estación (404 si no existe)
+#    GET    /operarios           operarios, si están conectados, su IP y sus riegos
+#    GET    /riegos              riegos en curso
+#    GET    /eventos?desde=N     eventos de la auditoría con seq mayor que N
+#    GET    /clima               clima, alertas y temperaturas manuales
+#    POST   /estaciones/{id}/riego    body {"segundos": 20} (id ALL = todas)
+#    DELETE /estaciones/{id}/riego    parada manual (id ALL = todas)
+#    PUT    /estaciones/{id}/estado   body {"accion": "bloquear" o "activar"}
+#    DELETE /estaciones/{id}/clave    revocar la clave de la estación
+#    PUT    /alertas/{id}             WM_W: body {"motivo": "HELADA" o "LLUVIA", "temperatura", "ciudad"}
+#    DELETE /alertas/{id}             WM_W: el clima vuelve a ser bueno
+#    PUT    /clima/{id}               WM_W: body {"ciudad", "temperatura", "descripcion"} o {"error"}
+#    PUT    /clima/{id}/manual        Front: body {"temperatura": -2}
+#    DELETE /clima/{id}/manual        Front: vuelve el clima real de WM_W
 # ============================================================
 
 def api_estaciones():
@@ -1676,11 +1890,23 @@ def api_estaciones():
     registradas = get_registradas()
     with lock_monitores:
         conectadas = set(monitores_conectados)
+    with lock_clima:
+        alertas, clima_ws, manual = dict(alertas_clima), dict(clima), dict(clima_manual)
     return [{"id": ws_id, "ubicacion": ubicacion, "estado": estado,
              "registrada": ws_id in registradas, "autenticada": ws_id in conectadas,
+             "clave": estado_clave(ws_id),
              "litros_totales": round(float(litros_totales.get(ws_id) or 0.0), 2),
-             "riego": telemetria.get(ws_id)}
+             "riego": telemetria.get(ws_id),
+             "alerta": alertas.get(ws_id), "clima": clima_ws.get(ws_id),
+             "temperatura_manual": manual.get(ws_id)}
             for ws_id, ubicacion, estado in get_estaciones()]
+
+
+#ACTIVA, INCORRECTA (llegan mensajes que no se pueden descifrar) o SIN_CLAVE
+def estado_clave(ws_id):
+    if ws_id in estaciones_clave_mala:
+        return "INCORRECTA"
+    return "ACTIVA" if obtener_clave_ws(ws_id) else "SIN_CLAVE"
 
 
 def api_operarios():
@@ -1712,7 +1938,7 @@ def api_riegos():
 #   GET  /             -> la página
 #   GET  /api/estado   -> el estado en JSON
 #   GET  /api/eventos?desde=N -> los eventos de la auditoría con seq mayor que N
-#   GET  /estaciones, /operarios, /riegos, /eventos -> API_Central (ver arriba)
+#   /estaciones, /operarios, /riegos, /eventos, /alertas, /clima -> API_Central (ver arriba)
 #   POST /api/comando  -> ejecutar un botón
 #   /registry/...      -> el Registry (WM_Registry.py). Va antes de la contraseña
 #                         del panel: lo usan los monitores, no las personas
@@ -1812,8 +2038,120 @@ class ManejadorPanelWeb(http.server.BaseHTTPRequestHandler):
             except ValueError:
                 desde = 0
             self._json(200, obtener_eventos(desde))
+        elif partes == ["clima"]:
+            with lock_clima:
+                self._json(200, {"clima": dict(clima), "alertas": dict(alertas_clima),
+                                 "manual": dict(clima_manual)})
         else:
             self._responder(404, "text/plain; charset=utf-8", "No encontrado")
+
+    #Lee el body JSON. Si está mal contesta 400 y devuelve None
+    def _leer_body(self):
+        try:
+            longitud = min(int(self.headers.get("Content-Length", 0)), 10_000)   # como mucho leemos 10 KB
+            datos = json.loads(self.rfile.read(longitud) or b"{}")
+            if isinstance(datos, dict):
+                return datos
+        except (ValueError, UnicodeDecodeError):
+            pass
+        self._json(400, {"mensajes": ["El body tiene que ser un objeto JSON"]})
+        return None
+
+    #Trocea la ruta y comprueba la estación. Devuelve (partes, ws_id) o
+    #(partes, None) si ya ha contestado 404
+    def _ruta_api(self, permitir_all=False):
+        partes = [p for p in urllib.parse.urlparse(self.path).path.split("/") if p]
+        ws_id = partes[1].upper() if len(partes) >= 2 else None
+        if ws_id and not (permitir_all and ws_id == "ALL") and get_estado_estacion(ws_id) is None:
+            self._json(404, {"mensajes": [f"La estación {ws_id} no existe"]})
+            return partes, None
+        return partes, ws_id
+
+    #Rutas POST de API_Central: regar
+    def _api_post(self):
+        partes, ws_id = self._ruta_api(permitir_all=True)
+        if not (len(partes) == 3 and partes[0] == "estaciones" and partes[2] == "riego"):
+            return self._responder(404, "text/plain; charset=utf-8", "No encontrado")
+        if ws_id is None:
+            return
+        datos = self._leer_body()
+        if datos is None:
+            return
+        try:
+            segundos = int(datos.get("segundos", 20))
+        except (TypeError, ValueError):
+            return self._json(400, {"mensajes": ["segundos tiene que ser un número"]})
+        mensajes = []
+        admin_forzar_riego(ws_id, segundos, publicar_mensaje=mensajes.append)
+        self._json(200, {"mensajes": mensajes})
+
+    #Rutas PUT de API_Central: estado, alertas y clima
+    def do_PUT(self):
+        if not self._autorizado():
+            return
+        partes, ws_id = self._ruta_api(permitir_all=True)
+        ip = self.client_address[0]
+        es = lambda *r: len(partes) == len(r) and all(a == b or b is None for a, b in zip(partes, r))
+        if not (es("estaciones", None, "estado") or es("alertas", None) or es("clima", None)
+                or es("clima", None, "manual")):
+            return self._responder(404, "text/plain; charset=utf-8", "No encontrado")
+        if ws_id is None:
+            return
+        if ws_id == "ALL" and not es("estaciones", None, "estado"):
+            return self._json(404, {"mensajes": ["La estación ALL no existe"]})
+        datos = self._leer_body()
+        if datos is None:
+            return
+        if es("estaciones", None, "estado"):
+            accion = str(datos.get("accion", "")).lower()
+            if accion == "bloquear":
+                return self._json(200, {"mensajes": [admin_bloquear_estacion(ws_id)]})
+            if accion == "activar":
+                return self._json(200, {"mensajes": [admin_activar_estacion(ws_id)]})
+            return self._json(400, {"mensajes": ["accion tiene que ser bloquear o activar"]})
+        if es("clima", None, "manual"):
+            try:
+                temperatura = float(datos.get("temperatura"))
+            except (TypeError, ValueError):
+                return self._json(400, {"mensajes": ["temperatura tiene que ser un número"]})
+            return self._json(200, {"mensajes": [poner_clima_manual(ws_id, temperatura, ip)]})
+        #Lo que manda WM_W se ignora si la estación tiene la temperatura puesta a mano
+        if ws_id in clima_manual:
+            return self._json(200, {"mensajes": [f"{ws_id} tiene la temperatura puesta a mano: se ignora WM_W"]})
+        if es("alertas", None):
+            if datos.get("motivo") not in ("HELADA", "LLUVIA"):
+                return self._json(400, {"mensajes": ["motivo tiene que ser HELADA o LLUVIA"]})
+            return self._json(200, {"mensajes": [poner_alerta_clima(ws_id, datos, ip=ip)]})
+        guardar_clima(ws_id, datos, ip)
+        self._json(200, {"mensajes": ["ok"]})
+
+    #Rutas DELETE de API_Central: parar riego, quitar alerta, quitar
+    #temperatura manual y revocar la clave
+    def _api_delete(self):
+        partes, ws_id = self._ruta_api(permitir_all=True)
+        ip = self.client_address[0]
+        rutas = (len(partes) == 3 and partes[0] == "estaciones" and partes[2] in ("riego", "clave")) or \
+                (len(partes) == 2 and partes[0] == "alertas") or \
+                (len(partes) == 3 and partes[0] == "clima" and partes[2] == "manual")
+        if not rutas:
+            return self._responder(404, "text/plain; charset=utf-8", "No encontrado")
+        if ws_id is None:
+            return
+        if partes[-1] == "riego":
+            return self._json(200, {"mensajes": [admin_parar_riego(ws_id)]})
+        if ws_id == "ALL":
+            return self._json(404, {"mensajes": ["La estación ALL no existe"]})
+        if partes[0] == "alertas":
+            if ws_id in clima_manual:
+                return self._json(200, {"mensajes": [f"{ws_id} tiene la temperatura puesta a mano: se ignora WM_W"]})
+            return self._json(200, {"mensajes": [quitar_alerta_clima(ws_id, ip=ip)]})
+        if partes[0] == "clima":
+            return self._json(200, {"mensajes": [quitar_clima_manual(ws_id, ip)]})
+        #revocar_clave la hace Sara (semana 3). Hasta que exista, la ruta contesta 501
+        revocar = globals().get("revocar_clave")
+        if revocar is None:
+            return self._json(501, {"mensajes": ["Revocar claves todavía no está hecho"]})
+        self._json(200, {"mensajes": [revocar(ws_id)]})
 
     def do_POST(self):
         if WM_Registry.es_ruta_registry(self.path):
@@ -1821,8 +2159,7 @@ class ManejadorPanelWeb(http.server.BaseHTTPRequestHandler):
         if not self._autorizado():
             return
         if self.path != "/api/comando":
-            self._responder(404, "text/plain; charset=utf-8", "No encontrado")
-            return
+            return self._api_post()
         try:
             longitud = min(int(self.headers.get("Content-Length", 0)), 10_000)   # como mucho leemos 10 KB
             datos = json.loads(self.rfile.read(longitud) or b"{}")
@@ -1833,13 +2170,13 @@ class ManejadorPanelWeb(http.server.BaseHTTPRequestHandler):
             self._responder(400, "application/json", json.dumps({"mensajes": [f"[ADMIN ERROR] {e}"]}))
 
 
-    # De momento solo lo usa el Registry (la baja). API_Central añadirá aquí sus DELETE
+    #Lo usan el Registry (la baja) y API_Central
     def do_DELETE(self):
         if WM_Registry.es_ruta_registry(self.path):
             return WM_Registry.atender(self, "DELETE")
         if not self._autorizado():
             return
-        self._responder(404, "text/plain; charset=utf-8", "No encontrado")
+        self._api_delete()
 
 
 # Servidor web. ThreadingHTTPServer atiende cada petición en un hilo distinto

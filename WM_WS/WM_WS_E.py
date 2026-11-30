@@ -8,6 +8,8 @@
 #   - Cierra cuando se acaba el tiempo, cuando Central manda CERRAR,
 #     al pulsar una tecla o si se cierra el programa
 #   - Avisa por su terminal si el operario del riego en curso deja de dar señales
+#   - Todo lo que se cruza con Central por Kafka va cifrado con la clave de
+#     la estación (fichero datos/clave_WS-XX.key, que escribe el Monitor)
 #
 #  Teclas: k = avería | o = reparar | a <seg> = riego manual | p = parar
 #
@@ -24,6 +26,7 @@ import signal
 import os
 from kafka import KafkaProducer, KafkaConsumer
 from kafka.errors import NoBrokersAvailable
+from cifrado import cifrar, descifrar
 import logging
 logging.getLogger("kafka").addHandler(logging.NullHandler())   # para que kafka-python no llene la pantalla de avisos
 
@@ -39,6 +42,7 @@ TOPIC_RESPUESTAS = "wm_respuestas"   # Central -> quien pidió el riego (y el LA
 MAX_ANTIGUEDAD_ORDEN = 4    # las órdenes con más de 4 s se ignoran
 TIMEOUT_FO = 6              #segundos sin latido del operario para avisar de que ha caído
 latidos_fo = {}             #última vez que llegó el latido de cada operario: {"FO-01": hora}
+aviso_sin_clave = False     #para no repetir el aviso de "sin clave" cada segundo
 desfase_central = 0.0       # segundos que nuestro reloj va por delante del de Central (se calcula con su LATIDO)
 producer = None             # productor de Kafka, se crea en el main
 ws_id = None                # nuestro ID, nos lo dice el monitor al conectarnos
@@ -49,13 +53,39 @@ DIR_DATOS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "datos")
 
 
 #Publica un mensaje en Kafka añadiéndole nuestro ID y la hora
+#Va cifrado dentro de un sobre {"ws_id", "cifrado"}: el ws_id va a la vista
+#para que Central sepa con qué clave descifrarlo. Devuelve False si no se ha podido
 def publicar(topic, mensaje): #se llama cada segundo, si esperan la confirmación con flush, el caudalimetro se retrasaria
+    global aviso_sin_clave
     mensaje["ws_id"] = ws_id
     mensaje["ts"] = time.time()
+    clave = leer_clave()
+    if not clave:
+        if not aviso_sin_clave:
+            print("[ENGINE] Sin clave de cifrado (¿el Monitor se ha autenticado?): no se puede enviar nada a CENTRAL.")
+            aviso_sin_clave = True
+        return False
+    aviso_sin_clave = False
     try:
-        producer.send(topic, key=ws_id, value=mensaje)
+        producer.send(topic, key=ws_id, value={"ws_id": ws_id, "cifrado": cifrar(clave, mensaje)})
+        return True
     except Exception as e:
         print(f"[ENGINE] Error publicando en Kafka: {e}")
+        return False
+
+
+#Clave de cifrado de la estación. Se lee del fichero cada vez que se usa,
+#así si alguien la cambia se nota al momento sin reiniciar. Para probar sin
+#Monitor autenticado, la variable de entorno WM_CLAVE_PRUEBA. Nunca va en el código
+def leer_clave():
+    try:
+        with open(os.path.join(DIR_DATOS, f"clave_{ws_id}.key"), encoding="utf-8") as f:
+            clave = f.read().strip()
+        if clave:
+            return clave
+    except OSError:
+        pass
+    return os.environ.get("WM_CLAVE_PRUEBA")
 
 
 
@@ -92,9 +122,11 @@ def recuperar_riego():
     except (FileNotFoundError, ValueError):
         return
     print(f"[ENGINE] Riego interrumpido encontrado ({datos['litros']} l). Enviando estado final a CENTRAL...")
-    publicar(TOPIC_TELEMETRIA, {"tipo": "FIN", "motivo": "RECUPERADO_TRAS_CAIDA",
-                                "duracion": datos["duracion"], "litros": datos["litros"],
-                                "op_id": datos["op_id"], "req_id": datos["req_id"]})
+    if not publicar(TOPIC_TELEMETRIA, {"tipo": "FIN", "motivo": "RECUPERADO_TRAS_CAIDA",
+                                       "duracion": datos["duracion"], "litros": datos["litros"],
+                                       "op_id": datos["op_id"], "req_id": datos["req_id"]}):
+        print("[ENGINE] No se pudo enviar el estado final; se reintentará en el próximo arranque.")
+        return #sin borrar el fichero, para no perder los litros
     try:
         producer.flush(timeout=5) #es importante que llegue para borrar el estado
         borrar_estado()
@@ -269,18 +301,23 @@ def escuchar_ordenes(broker):
                     if orden.get("tipo") == "LATIDO_FO":
                         latidos_fo[orden.get("op_id")] = time.time()
                     continue
+                if msg.topic == TOPIC_RESPUESTAS and orden.get("tipo") == "LATIDO":
+                    ultimo_latido = time.time()
+                    # El LATIDO lleva la hora de Central: comparándola con la
+                    # nuestra sabemos cuánto se desvía nuestro reloj del suyo
+                    desfase_central = time.time() - orden.get("ts", time.time())
+                    continue
+                if orden.get("ws_id") != ws_id or "cifrado" not in orden:
+                    continue        # es para otra estación (o no viene cifrado)
+                orden = descifrar(leer_clave(), orden["cifrado"])
+                if orden is None:
+                    print("[ENGINE] Mensaje de CENTRAL que no se puede descifrar: la clave no es la correcta.")
+                    continue
                 if msg.topic == TOPIC_RESPUESTAS:
-                    if orden.get("tipo") == "LATIDO":
-                        ultimo_latido = time.time()
-                        # El LATIDO lleva la hora de Central: comparándola con la
-                        # nuestra sabemos cuánto se desvía nuestro reloj del suyo
-                        desfase_central = time.time() - orden.get("ts", time.time())
-                    elif orden.get("op_id") == f"MANUAL-{ws_id}":
+                    if orden.get("op_id") == f"MANUAL-{ws_id}":
                         # Respuesta a un riego manual pedido desde esta estación
                         print(f"[ENGINE] CENTRAL ({orden.get('tipo')}): {orden.get('mensaje')}")
                     continue
-                if orden.get("ws_id") != ws_id:
-                    continue        # la orden es para otra estación
                 # La antigüedad se calcula con la hora de Central (nuestro reloj
                 # corregido con el desfase). Así, aunque el PC tenga la hora mal,
                 # no descartamos órdenes buenas
