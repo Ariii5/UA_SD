@@ -351,6 +351,7 @@ def mantener_conexion_central(central_ip, central_port, ws_id, ubicacion):
     global sock_central_global
     while not parar_conexion.is_set():   # se para al darse de baja
         resultado = connect_to_central(central_ip, central_port, ws_id, ubicacion)
+        intento_terminado.set()          # el menú ya puede volver a pintarse
         if resultado == "SIN_REGISTRO":
             break
         if resultado is None:
@@ -526,12 +527,17 @@ def ver_estado(ws_id):
 
 hilo_conexion = None
 parar_conexion = threading.Event()   # se activa al darse de baja: deja de reintentar
+# Se activa cuando termina un intento de autenticación (bien o mal). El menú
+# lo espera antes de volver a pintarse, para que los mensajes no se mezclen
+intento_terminado = threading.Event()
+ESPERA_AUTENTICACION = 15            # segundos máximos que el menú espera
 
 
 # Opción 2: autenticarse. Si ya hay conexión, la cierra y el bucle vuelve a
 # conectar y a autenticarse (así se obtiene una clave nueva)
 def iniciar_autenticacion(ip_central, puerto_central, ws_id, ubicacion):
     global hilo_conexion
+    intento_terminado.clear()
     if hilo_conexion and hilo_conexion.is_alive():
         print(f"[{ws_id} - CLIENTE] Volviendo a autenticarse...")
         cerrar_socket_central()
@@ -568,6 +574,7 @@ MENU = """
 
 
 def menu(ip_central, puerto_central, ws_id, ubicacion):
+    time.sleep(0.5)   # que salgan antes los mensajes de arranque de los otros hilos
     while True:
         print(MENU)
         opcion = input("Opción: ").strip()
@@ -575,6 +582,8 @@ def menu(ip_central, puerto_central, ws_id, ubicacion):
             registrarse(ws_id, ubicacion)
         elif opcion == "2":
             iniciar_autenticacion(ip_central, puerto_central, ws_id, ubicacion)
+            # Esperamos a que termine el intento (con Railway tarda un poco, va por internet)
+            intento_terminado.wait(ESPERA_AUTENTICACION)
         elif opcion == "3":
             modificar_clave(ws_id)
         elif opcion == "4":
