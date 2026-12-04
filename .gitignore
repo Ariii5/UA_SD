@@ -21,3 +21,6 @@ registry.crt
 *_privada.pem
 # Clave pública de la Central: se genera en cada Central (local, Railway...)
 central_publica.pem
+
+#para el visual
+.vs/
