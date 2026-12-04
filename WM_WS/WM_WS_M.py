@@ -13,7 +13,8 @@
 #   3. MENÚ (Release 2), si se lanza en una terminal:
 #        1 Registrarse en el Registry (por HTTPS): guarda el token y la
 #          clave pública de la Central en datos/
-#        2 Autenticarse en la Central (o volver a autenticarse)
+#        2 Autenticarse en la Central (para volver a autenticarse: 1 y luego 2;
+#          el token es de un solo uso y caduca a los 30 s)
 #        3 Modificar la clave (escribe datos/clave_WS-XX.key, para la prueba del profe)
 #        4 Darse de baja en el Registry
 #        5 Ver el estado de la estación
@@ -32,7 +33,10 @@ import socket
 import threading
 import time
 import base64
+import hashlib
 import requests
+from cryptography.fernet import Fernet
+from cifrado import cifrar, descifrar
 from cryptography.hazmat.primitives import serialization, hashes
 from cryptography.hazmat.primitives.asymmetric import rsa, padding
 
@@ -68,6 +72,10 @@ def ruta_clave(ws_id):
     return os.path.join(DIR_DATOS, f"clave_{ws_id}.key")
 
 
+def ruta_clave_buena(ws_id):
+    return os.path.join(DIR_DATOS, f"clave_{ws_id}.buena")
+
+
 def ruta_publica_central():
     return os.path.join(DIR_DATOS, "central_publica.pem")
 
@@ -93,6 +101,28 @@ def escribir_fichero(ruta, contenido, secreto=False):
             f.write(datos)
 
 
+# El fichero del token tiene dos líneas: el token y la hora (time.time()) en que
+# se recibió. Devuelve solo el token, o None si no hay
+def leer_token(ws_id):
+    contenido = leer_fichero(ruta_token(ws_id))
+    return contenido.splitlines()[0].strip() if contenido else None
+
+
+# Segundos desde que se recibió el token (solo para enseñarlo en "Ver estado":
+# quien decide si ha caducado es la Central), o None
+def edad_token(ws_id):
+    contenido = leer_fichero(ruta_token(ws_id))
+    try:
+        return time.time() - float(contenido.splitlines()[1])
+    except (AttributeError, IndexError, ValueError):
+        return None
+
+
+def borrar_token(ws_id):
+    if os.path.exists(ruta_token(ws_id)):
+        os.remove(ruta_token(ws_id))
+
+
 def leer_fichero(ruta):
     try:
         with open(ruta, "r", encoding="utf-8") as f:
@@ -104,31 +134,51 @@ def leer_fichero(ruta):
 
 #Envíos a Central
 
-# Manda una trama a Central. Todas las tramas acaban en "\n" para que Central
-# sepa dónde termina cada una aunque le lleguen dos juntas
+# Cifra una trama con la clave de la estación, que se lee del fichero CADA VEZ
+# (si el profe la cambia con la opción 3, se nota al momento).
+# Lo que se manda es cifrar(clave, {"trama": "PING"}): un texto sin saltos de línea
+def cifrar_trama(ws_id, trama):
+    clave = leer_fichero(ruta_clave(ws_id))
+    if not clave:
+        return None
+    try:
+        return cifrar(clave, {"trama": trama})
+    except Exception:
+        # El fichero tiene algo que no es una clave Fernet (editado a mano): no se
+        # puede cifrar. Se manda tal cual y la Central no lo aceptará (clave incorrecta)
+        return trama
+
+
+# Manda una trama a Central, cifrada. Todas las tramas acaban en "\n" para que
+# Central sepa dónde termina cada una aunque le lleguen dos juntas
 def avisar_central(ws_id, trama): #trama=mensaje (ALERT#FUGA)
     if not sock_central_global:
         print(f"[{ws_id} - CLIENTE] Sin conexión con Central: no se puede enviar '{trama}'.")
         return
+    linea = cifrar_trama(ws_id, trama)
+    if linea is None:
+        print(f"[{ws_id} - CLIENTE] Sin clave de cifrado: no se puede enviar '{trama}'.")
+        return
     try:
-        print(f"[{ws_id} - CLIENTE] Enviando '{trama}' a WM_Central...")
+        print(f"[{ws_id} - CLIENTE] Enviando '{trama}' (cifrado) a WM_Central...")
         with lock_envio_central:
-            sock_central_global.sendall((trama + "\n").encode("utf-8"))
+            sock_central_global.sendall((linea + "\n").encode("utf-8"))
     except OSError as e:
         print(f"[{ws_id} - CLIENTE] No se pudo avisar a Central: {e}")
 
 
 #Hilo que manda un PING a Central cada 2 s. Si Central deja de recibirlos
 #durante 6 s, da la estación por DESCONECTADA (monitor colgado, red caída...)
-def enviar_latidos():
+def enviar_latidos(ws_id):
     while True:
         time.sleep(LATIDO_CENTRAL)
         sock = sock_central_global #si se pone a none por otro proceso cuando entra en el try, salta un error q no captura osError,
                                     #por eso se mete en otra variable
-        if sock:
+        linea = cifrar_trama(ws_id, "PING")   # el PING también va cifrado
+        if sock and linea:
             try:
                 with lock_envio_central:
-                    sock.sendall(b"PING\n")
+                    sock.sendall((linea + "\n").encode("utf-8"))
             except OSError:
                 #Si falla no hacemos nada aquí: la caída ya la detecta
                 #mantener_conexion_central y se encarga de reconectar
@@ -256,7 +306,7 @@ def leer_linea(sock, buffer=b""):
 # Monta la trama de autenticación REG#id#token_cifrado#publica_monitor#ip.
 # Devuelve None si falta algo (no nos hemos registrado)
 def trama_autenticacion(ws_id):
-    token = leer_fichero(ruta_token(ws_id))
+    token = leer_token(ws_id)
     pem_central = leer_fichero(ruta_publica_central())
     if not token or not pem_central:
         return None
@@ -278,6 +328,13 @@ def guardar_clave_recibida(ws_id, linea):
     cifrada = base64.b64decode(linea[len("CLAVE#"):])
     clave = cargar_privada_monitor(ws_id).decrypt(cifrada, OAEP)
     escribir_fichero(ruta_clave(ws_id), clave, secreto=True)
+    # Copia de la clave buena, para poder volver a ponerla con la opción 3 ("buena")
+    escribir_fichero(ruta_clave_buena(ws_id), clave, secreto=True)
+
+
+# Motivos de rechazo con los que no tiene sentido reintentar con el mismo token:
+# hay que registrarse otra vez para conseguir uno nuevo
+MOTIVOS_SIN_REMEDIO = ("TOKEN_INVALIDO", "TOKEN_INCORRECTO", "TOKEN_ILEGIBLE", "DADA_DE_BAJA", "NO_EXISTE")
 
 
 #Conecta con Central, hace el saludo ENQ/ACK y se autentica con su token.
@@ -287,7 +344,7 @@ def connect_to_central(central_ip, central_port, ws_id, ubicacion):
     global sock_central_global
     trama = trama_autenticacion(ws_id)
     if trama is None:
-        print(f"[{ws_id} - CLIENTE] No hay token: primero hay que registrarse en el Registry (opción 1).")
+        print(f"[{ws_id} - CLIENTE] Primero regístrate (1).")
         return "SIN_REGISTRO"
     print(f"[{ws_id} - CLIENTE] Conectando con Central en {central_ip}:{central_port}...")
     try:
@@ -310,14 +367,32 @@ def connect_to_central(central_ip, central_port, ws_id, ubicacion):
 
         reg_response = client_sock.recv(1)
         if reg_response != ACK:
-            print(f"[{ws_id} - CLIENTE] Error: Central rechazó la autenticación (token incorrecto, "
-                  "estación dada de baja o ya conectada).")
+            # Detrás del NACK la Central manda el motivo (TOKEN_CADUCADO\n...).
+            # Si no llega nada en 2 s, seguimos sin motivo
+            motivo = None
+            try:
+                client_sock.settimeout(2)
+                motivo, _ = leer_linea(client_sock)
+            except Exception:
+                pass
             client_sock.close()
-            return None
+            if motivo == "TOKEN_CADUCADO":
+                borrar_token(ws_id)   # ya no sirve: hay que pedir otro
+                print(f"[{ws_id} - CLIENTE] Token caducado. Vuelve a registrarte (1).")
+                return "SIN_REGISTRO"
+            if motivo in MOTIVOS_SIN_REMEDIO:
+                borrar_token(ws_id)
+                print(f"[{ws_id} - CLIENTE] La Central ha rechazado la autenticación ({motivo}). "
+                      "Vuelve a registrarte (1).")
+                return "SIN_REGISTRO"
+            print(f"[{ws_id} - CLIENTE] La Central ha rechazado la autenticación"
+                  + (f" ({motivo})." if motivo else "."))
+            return None   # p. ej. DUPLICADO: el monitor viejo aún no se ha ido; se reintenta
 
         #3. Detrás del ACK llega CLAVE#...: nuestra clave simétrica
         linea, resto = leer_linea(client_sock)
         guardar_clave_recibida(ws_id, linea)
+        borrar_token(ws_id)   # el token es de un solo uso: ya no sirve para nada
         print(f"[{ws_id} - CLIENTE] ¡Autenticación OK! Clave simétrica recibida y guardada en {ruta_clave(ws_id)}")
         client_sock.settimeout(None)   #ya autenticados: a partir de aquí esperamos sin límite
         sock_central_global = client_sock
@@ -331,12 +406,22 @@ def connect_to_central(central_ip, central_port, ws_id, ubicacion):
         return None
 
 
-#Muestra por pantalla las órdenes que nos manda Central
-def procesar_mensaje_central(ws_id, mensaje):
-    if not mensaje:
+#Muestra por pantalla las órdenes que nos manda Central. Llegan cifradas con
+#nuestra clave: si no se pueden descifrar (la clave del fichero no es la buena)
+#se avisa y no se hace nada con ellas
+def procesar_mensaje_central(ws_id, linea):
+    if not linea:
         return
+    datos = descifrar(leer_fichero(ruta_clave(ws_id)), linea)
+    if not isinstance(datos, dict) or "trama" not in datos:
+        print(f"\n[{ws_id} - CENTRAL] Mensaje de la Central que no se puede descifrar: clave incorrecta.")
+        return
+    mensaje = str(datos["trama"])
     if mensaje == "ORDEN#BLOQUEAR":
         print(f"\n[{ws_id} - CENTRAL]  ORDEN#BLOQUEAR recibida: la estación pasa a FUERA DE SERVICIO por orden de Central.")
+    elif mensaje == "ORDEN#CLAVE_REVOCADA":
+        print(f"\n[{ws_id} - CENTRAL]  La Central ha REVOCADO nuestra clave: la estación queda FUERA DE SERVICIO."
+              f"\n[{ws_id} - CENTRAL]  Para obtener una clave nueva hay que volver a autenticarse: 1 y luego 2.")
     elif mensaje == "ORDEN#ACTIVAR":
         print(f"\n[{ws_id} - CENTRAL]  ORDEN#ACTIVAR recibida: la estación vuelve a estar ACTIVADA (disponible).")
     else:
@@ -353,6 +438,9 @@ def mantener_conexion_central(central_ip, central_port, ws_id, ubicacion):
         resultado = connect_to_central(central_ip, central_port, ws_id, ubicacion)
         intento_terminado.set()          # el menú ya puede volver a pintarse
         if resultado == "SIN_REGISTRO":
+            # Sin terminal (Docker) nadie puede pulsar 1: nos registramos solos y seguimos
+            if modo_automatico and registry_url and registrarse(ws_id, ubicacion, cerrar_conexion=False):
+                continue
             break
         if resultado is None:
             print(f"[{ws_id} - CLIENTE] Reintentando conexión con Central en {REINTENTO_CENTRAL}s...")
@@ -460,21 +548,30 @@ def peticion_registry(metodo, ruta, cuerpo=None):
 
 
 # Opción 1: registrarse. Guarda el token (secreto) y la clave pública de la Central
-def registrarse(ws_id, ubicacion):
+# Opción 1. También sirve para "volver a autenticarse": 1 y luego 2. Si estamos
+# conectados, primero se cierra el socket viejo (si no, el Registry contestaría
+# 409 porque la estación sigue conectada). Devuelve True si ha conseguido token
+def registrarse(ws_id, ubicacion, cerrar_conexion=True):
+    if cerrar_conexion and (sock_central_global or (hilo_conexion and hilo_conexion.is_alive())):
+        print(f"[{ws_id} - CLIENTE] Cerrando la conexión con la Central para volver a empezar...")
+        detener_conexion()
+        if hilo_conexion:
+            hilo_conexion.join(5)   # esperamos a que el hilo de la conexión termine
+        time.sleep(0.5)             # y a que la Central vea que nos hemos ido (si no: 409 "Estación conectada")
     codigo, datos = peticion_registry("POST", "/registry/estaciones", {"id": ws_id, "ubicacion": ubicacion})
     if codigo is None:
         print(f"[{ws_id} - REGISTRY] {datos}")
-    elif codigo == 201:
-        escribir_fichero(ruta_token(ws_id), datos["token"], secreto=True)
-        escribir_fichero(ruta_publica_central(), datos["clave_publica_central"])
-        print(f"[{ws_id} - REGISTRY] Registrada en el Registry como {ws_id} ({ubicacion}).")
-        print(f"[{ws_id} - REGISTRY] Token guardado en {ruta_token(ws_id)}")
-        print(f"[{ws_id} - REGISTRY] Clave pública de la Central guardada en {ruta_publica_central()}")
-    elif codigo == 409:
-        print(f"[{ws_id} - REGISTRY] {ws_id} ya está registrada. Si has perdido el token, "
-              "date de baja (opción 4) y vuelve a registrarte.")
-    else:
+        return False
+    if codigo != 201:
         print(f"[{ws_id} - REGISTRY] El Registry ha contestado {codigo}: {datos.get('error', datos)}")
+        return False
+    # Fichero del token: el token y, en la segunda línea, la hora en que llegó
+    escribir_fichero(ruta_token(ws_id), f"{datos['token']}\n{time.time()}", secreto=True)
+    escribir_fichero(ruta_publica_central(), datos["clave_publica_central"])
+    print(f"[{ws_id} - REGISTRY] Registrada en el Registry como {ws_id} ({ubicacion}).")
+    print(f"[{ws_id} - REGISTRY] Token guardado en {ruta_token(ws_id)} y clave pública de la Central en {ruta_publica_central()}")
+    print(f"[{ws_id} - REGISTRY] Token válido 30 s: autentícate con la opción 2")
+    return True
 
 
 # Opción 4: darse de baja. Borra el token (ya no vale) y deja de conectarse a la Central
@@ -492,21 +589,42 @@ def darse_de_baja(ws_id):
         print(f"[{ws_id} - REGISTRY] {ws_id} dada de baja. Ya no puede autenticarse en la Central.")
     else:
         print(f"[{ws_id} - REGISTRY] {ws_id} no estaba registrada.")
-    for ruta in (ruta_token(ws_id), ruta_clave(ws_id)):
+    for ruta in (ruta_token(ws_id), ruta_clave(ws_id), ruta_clave_buena(ws_id)):
         if os.path.exists(ruta):
             os.remove(ruta)
     detener_conexion()
 
 
-# Opción 3: modificar la clave a mano (para la prueba del profe: con una clave
-# mala los mensajes cifrados no se podrán descifrar)
+# Convierte un texto cualquiera en una clave Fernet válida (32 bytes en base64).
+# Si ya es una clave Fernet, se queda igual. Así, con "prueba123", el Monitor y el
+# Engine siguen pudiendo cifrar, pero con una clave que no es la de la Central:
+# la Central no lo puede descifrar, que es justo lo que se quiere probar
+def clave_fernet_de_texto(texto):
+    try:
+        Fernet(texto.encode("utf-8"))
+        return texto
+    except (ValueError, TypeError):
+        return base64.urlsafe_b64encode(hashlib.sha256(texto.encode("utf-8")).digest()).decode("ascii")
+
+
+# Opción 3: modificar la clave a mano (prueba del profe). Con una clave mala la
+# Central no puede descifrar nada de esta estación y la pone FUERA DE SERVICIO.
+# Con "buena" se vuelve a poner la que dio la Central y la estación vuelve sola
 def modificar_clave(ws_id):
-    texto = input("Nueva clave (texto): ").strip()
+    texto = input("Nueva clave (un texto cualquiera, o 'buena' para volver a la de la Central): ").strip()
     if not texto:
         print("No se ha cambiado nada.")
         return
-    escribir_fichero(ruta_clave(ws_id), texto, secreto=True)
-    print(f"[{ws_id} - CLAVES] Clave escrita en {ruta_clave(ws_id)}")
+    if texto.lower() == "buena":
+        buena = leer_fichero(ruta_clave_buena(ws_id))
+        if not buena:
+            print("No hay clave buena guardada: autentícate primero (opción 2).")
+            return
+        escribir_fichero(ruta_clave(ws_id), buena, secreto=True)
+        print(f"[{ws_id} - CLAVES] Vuelve a estar la clave buena en {ruta_clave(ws_id)}")
+        return
+    escribir_fichero(ruta_clave(ws_id), clave_fernet_de_texto(texto), secreto=True)
+    print(f"[{ws_id} - CLAVES] Clave cambiada en {ruta_clave(ws_id)} (ya no es la de la Central)")
 
 
 # Opción 5: resumen de cómo está la estación
@@ -515,7 +633,8 @@ def ver_estado(ws_id):
         return "sí" if v else "no"
     print(f"\n  Estación:            {ws_id}")
     print(f"  Registry:            {registry_url or '(sin configurar)'}")
-    print(f"  Token guardado:      {si_no(os.path.exists(ruta_token(ws_id)))}")
+    edad = edad_token(ws_id)
+    print(f"  Token guardado:      {si_no(leer_token(ws_id))}" + (f" (recibido hace {edad:.0f} s)" if edad is not None else ""))
     print(f"  Pública de Central:  {si_no(os.path.exists(ruta_publica_central()))}")
     print(f"  Par RSA del Monitor: {si_no(os.path.exists(ruta_privada_monitor(ws_id)))}")
     print(f"  Clave simétrica:     {si_no(os.path.exists(ruta_clave(ws_id)))}")
@@ -526,6 +645,7 @@ def ver_estado(ws_id):
 #Conexión con la Central en su propio hilo (la arranca la opción 2)
 
 hilo_conexion = None
+modo_automatico = False              # True sin terminal (Docker): se registra y autentica solo
 parar_conexion = threading.Event()   # se activa al darse de baja: deja de reintentar
 # Se activa cuando termina un intento de autenticación (bien o mal). El menú
 # lo espera antes de volver a pintarse, para que los mensajes no se mezclen
@@ -538,9 +658,12 @@ ESPERA_AUTENTICACION = 15            # segundos máximos que el menú espera
 def iniciar_autenticacion(ip_central, puerto_central, ws_id, ubicacion):
     global hilo_conexion
     intento_terminado.clear()
+    if not leer_token(ws_id) and not modo_automatico:
+        print(f"[{ws_id} - CLIENTE] Primero regístrate (1).")
+        intento_terminado.set()
+        return
     if hilo_conexion and hilo_conexion.is_alive():
-        print(f"[{ws_id} - CLIENTE] Volviendo a autenticarse...")
-        cerrar_socket_central()
+        cerrar_socket_central()   # el bucle vuelve a conectar con el token nuevo
         return
     parar_conexion.clear()
     hilo_conexion = threading.Thread(target=mantener_conexion_central,
@@ -565,7 +688,8 @@ def detener_conexion():
 MENU = """
 ------------------- MENÚ DEL MONITOR -------------------
   1 Registrarse en el Registry
-  2 Autenticarse en la Central (o volver a autenticarse)
+  2 Autenticarse en la Central
+     (para volver a autenticarse: 1 y luego 2)
   3 Modificar clave
   4 Darse de baja en el Registry
   5 Ver estado
@@ -628,7 +752,7 @@ if __name__ == "__main__":
     engine_server_thread.start()
 
     #Hilo 2: latido hacia Central
-    threading.Thread(target=enviar_latidos, daemon=True).start()
+    threading.Thread(target=enviar_latidos, args=(ws_id,), daemon=True).start()
 
     #Par RSA de esta estación (solo se crea la primera vez)
     asegurar_par_monitor(ws_id)
@@ -641,8 +765,9 @@ if __name__ == "__main__":
             #Sin terminal (Docker, segundo plano): si no tenemos token y está
             #WM_REGISTRY_URL, nos registramos; luego nos autenticamos y el hilo
             #principal se queda esperando (se reconecta solo si Central se cae)
-            if not os.path.exists(ruta_token(ws_id)) and registry_url:
-                registrarse(ws_id, ubicacion)
+            modo_automatico = True
+            if not leer_token(ws_id) and registry_url:
+                registrarse(ws_id, ubicacion, cerrar_conexion=False)
             iniciar_autenticacion(ip_central, puerto_central, ws_id, ubicacion)
             while True:
                 time.sleep(3600)

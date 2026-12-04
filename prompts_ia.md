@@ -287,3 +287,104 @@
 
 > "¿Cómo compruebo la integridad de SQLite ante caídas del servidor y que las transacciones y estados persistan correctamente, tanto en local como en Railway?"  
 > **Propósito:** Matar Central con `kill -9` durante escrituras concurrentes y verificar con `PRAGMA integrity_check` que la base de datos no se corrompe y conserva el último estado escrito, y confirmar que en Railway la BD reside en el volumen montado en `/app/data`.
+
+## Release 2 · Semana 3: Cifrado del Canal, Revocación y Caducidad de Claves, y Front Web
+
+### Cifrado simétrico de las tramas del socket entre Monitor y Central
+
+**Fecha:** 2 de diciembre de 2026  
+**Prompt:**
+
+> "Después de que la Central le mande al Monitor su clave con CLAVE#, todo lo que viaja por el socket tiene que ir cifrado con Fernet (PING, ALERT#FUGA, ORDEN#BLOQUEAR...). Si cifro cada trama, ¿sigue funcionando el buffer que separa las tramas por '\n'? ¿Qué hace la Central si recibe una línea que no puede descifrar?"  
+> **Propósito:** Cifrar en `WM_WS_M.py` cada trama como `cifrar(clave, {"trama": ...})` leyendo la clave del fichero en cada envío, y descifrarla en `handle_monitor_client` (`WM_Central.py`) con `obtener_clave_ws`, llamando a `clave_incorrecta`/`clave_correcta`. El texto de Fernet no contiene saltos de línea, así que el delimitador `\n` se mantiene. `notificar_monitor` también cifra las órdenes.
+
+---
+
+### Prueba de clave modificada en el Monitor con un texto cualquiera
+
+**Fecha:** 2 de diciembre de 2026  
+**Prompt:**
+
+> "Para la prueba del profesor, la opción 'Modificar clave' del Monitor escribe un texto como 'prueba123' en datos/clave_WS-XX.key, pero eso no es una clave Fernet válida y el Engine ni siquiera puede cifrar, así que la Central nunca recibe un mensaje 'no descifrable'. ¿Cómo hago que la prueba funcione y que luego se pueda volver a la clave buena?"  
+> **Propósito:** Convertir el texto introducido en una clave Fernet válida pero distinta (SHA-256 del texto en base64) para que Monitor y Engine cifren con una clave equivocada y la Central marque `MENSAJE_NO_DESCIFRABLE`, y guardar una copia de la clave recibida para restaurarla escribiendo 'buena'.
+
+---
+
+### Activar una estación con la clave incorrecta
+
+**Fecha:** 2 de diciembre de 2026  
+**Prompt:**
+
+> "Con la clave mala la estación pasa a FUERA DE SERVICIO, pero si pulso Activar en el panel vuelve a verde aunque la Central no entiende nada de lo que manda. ¿Dónde debería impedirse?"  
+> **Propósito:** Rechazar en `admin_activar_estacion` las estaciones que están en `estaciones_clave_mala`, igual que se hacía con las que tienen alerta de clima.
+
+---
+
+### Revocación de la clave simétrica de una estación
+
+**Fecha:** 2 de diciembre de 2026  
+**Prompt:**
+
+> "Tengo que implementar revocar_clave(ws_id): si la estación está regando hay que mandar CERRAR primero, después borrar la clave, ponerla FUERA DE SERVICIO y auditarlo. Pero el FIN del riego llega cifrado con la clave de la estación: si la borro justo después del CERRAR, ¿se pierden los litros? ¿Y cómo evito que lo que sigue mandando el Monitor salga como 'mensaje no descifrable'?"  
+> **Propósito:** Crear `revocar_clave` en `WM_Central.py`, que espera hasta 5 s a que llegue el FIN antes de borrar la clave con `borrar_clave_ws`, avisa al Monitor con `ORDEN#CLAVE_REVOCADA` y apunta la estación en `claves_revocadas` para ignorar sus tramas hasta que se vuelva a autenticar. Se añade a la consola, al panel y a la ruta `DELETE /estaciones/{id}/clave` de API_Central.
+
+---
+
+### Token de un solo uso y motivo del rechazo en el Monitor
+
+**Fecha:** 2 de diciembre de 2026  
+**Prompt:**
+
+> "El token ahora caduca a los 30 s y solo se puede usar una vez. ¿Cómo sabe el Monitor por qué le ha rechazado la Central (token caducado, estación duplicada...) si solo recibe un byte NACK? ¿Y cómo organizo el menú para que 'volver a autenticarse' sea registrarse y autenticarse otra vez?"  
+> **Propósito:** Hacer que la Central envíe el motivo después del NACK (`TOKEN_CADUCADO\n`) y que `WM_WS_M.py` lo lea con un timeout de 2 s, borre el fichero del token tras AUTH_OK o TOKEN_CADUCADO y muestre "Primero regístrate (1)" o "Token caducado. Vuelve a registrarte (1)". La opción 1 cierra antes el socket viejo.
+
+---
+
+### Caducidad del token en la Central y token nuevo en el Registry
+
+**Fecha:** 2 de diciembre de 2026  
+**Prompt:**
+
+> "En handle_monitor_client, después de descifrar el token, ¿cómo compruebo que no han pasado más de 30 s desde que se dio y que solo se use una vez? Además, si el token se borra al usarse, el Registry contesta 409 'ya registrada' y la estación no puede pedir otro. ¿Cómo debería responder el POST si la estación ya existe?"  
+> **Propósito:** Añadir la columna `fecha_token` y las funciones `get_token` y `borrar_token` en `db_manager.py` (con los nombres previstos para WM_BD), comprobar `WM_TOKEN_CADUCIDAD` antes del hash en `WM_Central.py`, y hacer que el Registry genere un token nuevo para una estación existente salvo que esté conectada (409 "Estación conectada"). También se elimina una migración que, al reiniciar, habría marcado como no registradas todas las estaciones sin token.
+
+---
+
+### Puerto del panel ocupado por otros contenedores Docker
+
+**Fecha:** 2 de diciembre de 2026  
+**Prompt:**
+
+> "Al arrancar Central en local me sale 'OSError: [Errno 48] Address already in use' en el panel web, y en localhost:8080 me aparece otra web de un proyecto de WordPress que tengo en Docker. Con el 8081 me sale phpMyAdmin. ¿Cómo lo soluciono?"  
+> **Propósito:** Identificar que los contenedores de otro proyecto ocupan los puertos 8080 y 8081 y arrancar el panel en un puerto libre con el tercer argumento de `WM_Central.py` (8090).
+
+---
+
+### Clave pública de la Central en la base de datos
+
+**Fecha:** 4 de diciembre de 2026  
+**Prompt:**
+
+> "Cuando el Registry vaya en su propio servicio de Railway no podrá leer el fichero central_publica.pem del volumen de la Central. ¿Cómo hago que la Central guarde su clave pública en la base de datos al arrancar, sin que la privada salga nunca del volumen?"  
+> **Propósito:** Crear la tabla `central` y las funciones `guardar_clave_publica_central` y `obtener_clave_publica_central` en `db_manager.py` (futuro `PUT`/`GET /central/publica` de WM_BD), llamarlas en el arranque de `WM_Central.py` y hacer que el Registry entregue la clave leída de la base de datos.
+
+---
+
+### Front en Node.js con Express sin exponer la contraseña de API_Central
+
+**Fecha:** 4 de diciembre de 2026  
+**Prompt:**
+
+> "Tengo que hacer el Front en Node con Express, como en el tutorial, que cada segundo consulte API_Central (/estaciones, /riegos, /operarios, /clima, /eventos) y tenga pestañas y botones para regar, parar, bloquear, activar, revocar clave y poner la temperatura a mano. En Railway la Central tiene contraseña: si la página llama directamente a la API, la contraseña tendría que ir en el JavaScript. ¿Cómo lo estructuro?"  
+> **Propósito:** Crear `WM_Front/server.js`, que sirve la página, publica la configuración en `/config.js` a partir de variables de entorno y reenvía las peticiones de `/api/...` a API_Central añadiendo la cabecera `Authorization` (`WM_API_PASSWORD`), de modo que la contraseña no llega al navegador y no hay problemas de CORS. La página (`public/index.html`) usa `textContent` para no insertar HTML recibido de la API.
+
+---
+
+### El Front no conecta con API_Central usando localhost
+
+**Fecha:** 4 de diciembre de 2026  
+**Prompt:**
+
+> "El Front arranca bien, pero abajo pone 'Sin conexión con API_Central (http://localhost:8090)'. ¿Por qué no la encuentra si la dirección es correcta?"  
+> **Propósito:** Además de comprobar que la Central estaba arrancada, tener en cuenta que en macOS Node traduce `localhost` primero a IPv6 (`::1`) mientras que la Central solo escucha en IPv4; se añade `dns.setDefaultResultOrder("ipv4first")` en `server.js` y se usa `http://127.0.0.1:8090` por defecto.
+

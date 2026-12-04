@@ -121,13 +121,20 @@ monitores_conectados = {}
 bloqueadas_con_averia = set()
 
 
-# Manda una orden (ORDEN#BLOQUEAR, ORDEN#ACTIVAR) al monitor de una estación
+# Manda una orden (ORDEN#BLOQUEAR, ORDEN#ACTIVAR) al monitor de una estación.
+# Va cifrada con la clave de la estación: cifrar(clave, {"trama": orden}) + "\n".
+# El texto que da Fernet no tiene saltos de línea, así que el "\n" sigue
+# separando una trama de otra
 def notificar_monitor(ws_id: str, orden: str):
     with lock_monitores:
         sock = monitores_conectados.get(ws_id)
     if sock:
+        clave = obtener_clave_ws(ws_id)
+        if not clave:
+            print(f"[CENTRAL] {ws_id} no tiene clave: no se le puede mandar {orden}.")
+            return
         try:
-            sock.sendall(orden.encode("utf-8") + b"\n")
+            sock.sendall(cifrar(clave, {"trama": orden}).encode("utf-8") + b"\n")
         except Exception as e:
             # La orden no ha llegado al monitor (seguramente se acaba de caer)
             auditar_error("notificar_monitor", e, quien=ws_id, datos={"orden": orden})
@@ -154,6 +161,14 @@ def expulsar_monitor(ws_id):
 
 
 WM_Registry.al_dar_de_baja = expulsar_monitor
+
+
+def monitor_conectado(ws_id):
+    with lock_monitores:
+        return ws_id in monitores_conectados
+
+
+WM_Registry.esta_conectada = monitor_conectado
 
 TIMEOUT_MONITOR = 6     # si en 6 s no llega nada del monitor (ni un PING), la estación pasa a DESCONECTADA
 TIMEOUT_HANDSHAKE = 10  # tiempo máximo para hacer el saludo y el registro
@@ -213,13 +228,15 @@ def procesar_trama_monitor(ws_id, texto, ip="-"):
 # Con OAEP cifrar dos veces lo mismo da resultados distintos
 OAEP = padding.OAEP(mgf=padding.MGF1(algorithm=hashes.SHA256()), algorithm=hashes.SHA256(), label=None)
 MAX_TRAMA_REGISTRO = 16_384   # bytes: la trama REG ocupa unos 1 200; más que esto es basura
+TOKEN_CADUCIDAD = float(os.environ.get("WM_TOKEN_CADUCIDAD", 30))   # segundos de vida del token
 
 
 # Error de autenticación: lleva el motivo (para la auditoría) y una frase
 class AutenticacionFallida(Exception):
-    def __init__(self, motivo, frase, ws_id="DESCONOCIDO"):
+    def __init__(self, motivo, frase, ws_id="DESCONOCIDO", texto=None):
         super().__init__(frase)
         self.motivo, self.frase, self.ws_id = motivo, frase, ws_id
+        self.texto = texto or f"{ws_id} rechazada: {frase}"   # lo que sale en la auditoría
 
 
 # Lee del socket hasta el primer "\n". La trama REG ocupa más de 1 024 bytes
@@ -259,9 +276,20 @@ def comprobar_trama_registro(linea):
     except Exception:
         raise AutenticacionFallida("TOKEN_ILEGIBLE", "el token no está cifrado con la clave de la Central", ws_id)
 
+    # Token guardado: sal, hash y los segundos que hace que se dio
+    guardado = get_token(ws_id)
+    if guardado is None:
+        raise AutenticacionFallida("TOKEN_INVALIDO", "no tiene token (ya se usó o no se ha registrado)", ws_id)
+    # Caduca a los 30 s: se borra y tendrá que pedir otro al Registry
+    if guardado["segundos"] > TOKEN_CADUCIDAD:
+        borrar_token(ws_id)
+        raise AutenticacionFallida("TOKEN_CADUCADO", "token caducado", ws_id,
+                                   texto=f"Token de {ws_id} caducado ({guardado['segundos']:.0f} s)")
     # Se compara su hash con el guardado (el token nunca se guarda)
-    if not WM_Registry.comprobar_token(ws_id, token):
+    if not WM_Registry.token_coincide(token, guardado["sal"], guardado["hash"]):
         raise AutenticacionFallida("TOKEN_INCORRECTO", "token incorrecto", ws_id)
+    # Un solo uso: en cuanto se usa, se borra
+    borrar_token(ws_id)
 
     # La clave pública del monitor (PEM pasado a base64, porque el PEM tiene saltos de línea)
     try:
@@ -278,6 +306,24 @@ def comprobar_trama_registro(linea):
         except ValueError:
             pass
     return ws_id, publica_monitor, ip_declarada
+
+
+# Cada línea que manda el monitor después de autenticarse va cifrada con su
+# clave: cifrar(clave, {"trama": "PING"}). Se descifra con la clave que le dimos.
+#  - No se puede descifrar (la clave del monitor no es la buena): clave_incorrecta,
+#    que la pone FUERA DE SERVICIO y lo apunta en noticias, y la trama se ignora
+#  - Se descifra bien: clave_correcta (si estaba mal, vuelve sola) y se procesa
+def procesar_linea_cifrada(ws_id, linea, ip):
+    if not linea:
+        return
+    if ws_id in claves_revocadas:
+        return   #sin clave no se puede descifrar: se ignora hasta que se vuelva a autenticar
+    datos = descifrar(obtener_clave_ws(ws_id), linea)
+    if not isinstance(datos, dict) or "trama" not in datos:
+        clave_incorrecta(ws_id)
+        return
+    clave_correcta(ws_id)
+    procesar_trama_monitor(ws_id, str(datos["trama"]), ip)
 
 
 # Atiende a un monitor. Cada monitor que se conecta tiene su propio hilo
@@ -314,14 +360,16 @@ def handle_monitor_client(client_socket, client_address):
             linea, resto = leer_linea(client_socket)
             ws_id_pedido, publica_monitor, ip_declarada = comprobar_trama_registro(linea)
         except AutenticacionFallida as fallo:
-            client_socket.sendall(NACK)
+            # Detrás del NACK va el motivo, para que el Monitor sepa qué hacer
+            # (con TOKEN_CADUCADO: "Vuelve a registrarte")
+            client_socket.sendall(NACK + f"{fallo.motivo}\n".encode("utf-8"))
             print(f"[CENTRAL] Autenticación rechazada ({fallo.ws_id}): {fallo.frase}")
             # En los fallos la IP es la de la conexión: lo que diga el que llama no es de fiar
-            auditar("AUTH_FALLIDA", f"{fallo.ws_id} rechazada: {fallo.frase}",
+            auditar("AUTH_FALLIDA", fallo.texto,
                     nivel="AVISO", quien=fallo.ws_id, ip=ip, datos={"motivo": fallo.motivo})
             return
         except socket.timeout:
-            client_socket.sendall(NACK)
+            client_socket.sendall(NACK + b"TIMEOUT_REGISTRO\n")
             auditar("AUTH_FALLIDA", f"Conexión desde {ip} rechazada: no completó el registro a tiempo",
                     nivel="AVISO", quien="DESCONOCIDO", ip=ip, datos={"motivo": "TIMEOUT_REGISTRO"})
             return
@@ -339,7 +387,7 @@ def handle_monitor_client(client_socket, client_address):
             # Ya hay un monitor conectado con este ID: rechazamos al segundo.
             # Si el primero estaba colgado, a los 6 s sin PING se da por
             # desconectado y el nuevo podrá entrar en su siguiente intento
-            client_socket.sendall(NACK)
+            client_socket.sendall(NACK + b"DUPLICADO\n")
             print(f"[CENTRAL] Rechazado: ya hay un Monitor conectado como {ws_id_pedido}.")
             auditar("AUTH_FALLIDA", f"{ws_id_pedido} rechazada: ya hay un monitor conectado con ese ID",
                     nivel="AVISO", quien=ws_id_pedido, ip=ip_conexion, datos={"motivo": "DUPLICADO"})
@@ -353,6 +401,7 @@ def handle_monitor_client(client_socket, client_address):
         guardar_clave_ws(ws_id, clave.decode("ascii"))
         clave_cifrada = base64.b64encode(publica_monitor.encrypt(clave, OAEP)).decode("ascii")
         estaciones_clave_mala.pop(ws_id, None)   #clave nueva: lo que pasara con la vieja ya no cuenta
+        claves_revocadas.discard(ws_id)          #si se la habíamos revocado, ya tiene una nueva
         #si vuelve con una alerta de clima puesta, se queda fuera de servicio
         if ws_id in alertas_clima:
             fuera_por_clima.add(ws_id)
@@ -386,7 +435,7 @@ def handle_monitor_client(client_socket, client_address):
             # medias, así que vamos sacando del buffer las que estén completas
             while "\n" in buffer:
                 texto, buffer = buffer.split("\n", 1)
-                procesar_trama_monitor(ws_id, texto.strip(), ip)
+                procesar_linea_cifrada(ws_id, texto.strip(), ip)
 
     except Exception as e:
         print(f"[CENTRAL] Incidencia con {ws_id or client_address}: {e}")
@@ -469,6 +518,10 @@ clima_manual = {}         #temperatura puesta a mano desde el Front: {ws_id: tem
 #Estaciones de las que llegan mensajes que no se pueden descifrar: {ws_id: estado que tenían antes}
 estaciones_clave_mala = {}
 
+#Estaciones a las que la Central les ha revocado la clave. Hasta que vuelvan a
+#autenticarse no se les puede mandar nada ni se entiende lo que mandan
+claves_revocadas = set()
+
 
 # Publica un mensaje en Kafka con la hora y espera a que salga
 def enviar(topic, mensaje, clave):
@@ -525,6 +578,8 @@ def abrir_sobre(topic, m):
 #y la estación pasa a FUERA DE SERVICIO (solo la primera vez).
 #La usa también el socket con el Monitor
 def clave_incorrecta(ws_id):
+    if ws_id in claves_revocadas:
+        return   #no es que tenga la clave mal: se la hemos quitado nosotros (revocar_clave)
     estado = get_estado_estacion(ws_id)
     if estado is None or ws_id in estaciones_clave_mala:
         return   #no existe (alguien inventándose un ws_id) o ya estaba apuntada
@@ -1051,6 +1106,9 @@ def admin_activar_estacion(ws_id: str):
         if target in alertas_clima:   #con alerta de clima no se puede activar
             rechazadas.append(f"{target} (alerta de clima)")
             continue
+        if target in estaciones_clave_mala:   #con la clave mala tampoco: no entendemos lo que manda
+            rechazadas.append(f"{target} (clave incorrecta)")
+            continue
 
         bloqueadas_con_averia.discard(target)
         actualizar_estado_estacion(target, "DISPONIBLE")
@@ -1063,11 +1121,53 @@ def admin_activar_estacion(ws_id: str):
     if activadas:
         resultado.append(f"Activadas: {', '.join(activadas)}.")
     if rechazadas:
-        resultado.append(f"No se activan (no están FUERA DE SERVICIO): {', '.join(rechazadas)}.")
+        resultado.append(f"No se activan: {', '.join(rechazadas)}.")
     return "[ADMIN] " + " ".join(resultado)
 
 
 # Le dice al engine que cierre la válvula (por ejemplo, al bloquear la estación)
+ESPERA_FIN_AL_REVOCAR = 5   # segundos máximos esperando el FIN del riego antes de borrar la clave
+
+
+# Revocar la clave de una estación (ante una supuesta vulnerabilidad).
+#  1. Si está regando: CERRAR primero y esperar a que llegue el FIN. El FIN llega
+#     cifrado con su clave: si la borráramos antes, no lo podríamos leer
+#  2. Se le avisa al monitor (todavía con su clave) de que se la vamos a quitar
+#  3. Se borra la clave de la base de datos y queda FUERA DE SERVICIO
+# Para volver a funcionar, su Monitor tiene que autenticarse otra vez y recibirá
+# una clave nueva. La usan la consola, el panel y API_Central (DELETE /estaciones/{id}/clave)
+def revocar_clave(ws_id: str):
+    ws_id = ws_id.upper()
+    estado = get_estado_estacion(ws_id)
+    if estado is None:
+        return f"[ADMIN] La estación {ws_id} no existe."
+    if not obtener_clave_ws(ws_id):
+        return f"[ADMIN] {ws_id} no tiene clave que revocar."
+
+    with lock_riegos:
+        regando = ws_id in activos or ws_id in pendientes
+    if regando:
+        ordenar_cierre(ws_id, "CLAVE_REVOCADA")
+        limite = time.time() + ESPERA_FIN_AL_REVOCAR
+        while time.time() < limite:
+            with lock_riegos:
+                if ws_id not in activos and ws_id not in pendientes:
+                    break
+            time.sleep(0.1)
+
+    notificar_monitor(ws_id, "ORDEN#CLAVE_REVOCADA")
+    claves_revocadas.add(ws_id)
+    estaciones_clave_mala.pop(ws_id, None)
+    borrar_clave_ws(ws_id)
+    actualizar_estado_estacion(ws_id, "FUERA DE SERVICIO")
+    print(f"[CENTRAL] Clave de {ws_id} revocada -> FUERA DE SERVICIO hasta que se vuelva a autenticar")
+    auditar("CLAVE_REVOCADA", f"Clave de {ws_id} revocada por la Central. Tiene que volver a autenticarse",
+            nivel="AVISO", quien="CENTRAL",
+            datos={"ws_id": ws_id, "estado_anterior": estado, "riego_cortado": regando})
+    return f"[ADMIN] Clave de {ws_id} revocada" + (" (se ha cortado su riego)" if regando else "") + \
+           ". Queda FUERA DE SERVICIO hasta que su Monitor se vuelva a autenticar."
+
+
 def ordenar_cierre(ws_id, motivo="ORDEN_CENTRAL"):
     enviar_cifrado(TOPIC_ORDENES, ws_id, {"tipo": "CERRAR", "motivo": motivo})
 
@@ -1231,7 +1331,7 @@ def construir_panel():
     lineas.append("=================================================================================================================")
     lineas.append(f" LEYENDA: {COLOR_VERDE}● Disponible{RESET}  {COLOR_VERDE}● Regando{RESET}  {COLOR_ROJO}● Averiada/Fuga{RESET}  {COLOR_NARANJA}● Fuera de Servicio{RESET}  {COLOR_GRIS}● Desconectada{RESET}")
     lineas.append("=================================================================================================================")
-    lineas.append(" COMANDOS: regar <ID|all> <seg>  |  parar <ID|all>  |  bloquear <ID|all>  |  activar <ID|all>")
+    lineas.append(" COMANDOS: regar <ID|all> <seg>  |  parar <ID|all>  |  bloquear <ID|all>  |  activar <ID|all>  |  revocar <ID>")
     lineas.append("           alta-ws <ID> <ubicación>  |  alta-fo <ID> <nombre>")
     return "\n".join(lineas)
 
@@ -1285,6 +1385,8 @@ def ejecutar_comando_admin(command: str, publicar_mensaje):
             publicar_mensaje(admin_bloquear_estacion(partes[1].upper()))
         elif accion == "activar" and len(partes) == 2:
             publicar_mensaje(admin_activar_estacion(partes[1].upper()))
+        elif accion == "revocar" and len(partes) == 2:
+            publicar_mensaje(revocar_clave(partes[1].upper()))
         elif accion == "parar" and len(partes) == 2:
             publicar_mensaje(admin_parar_riego(partes[1].upper()))
         elif accion == "alta-ws" and len(partes) >= 3:
@@ -1295,7 +1397,7 @@ def ejecutar_comando_admin(command: str, publicar_mensaje):
         else:
             publicar_mensaje(
                 "[ADMIN] Uso: regar <WS_ID|all> <segundos>, "
-                "bloquear <WS_ID|all>, activar <WS_ID|all>, parar <WS_ID|all>, "
+                "bloquear <WS_ID|all>, activar <WS_ID|all>, parar <WS_ID|all>, revocar <WS_ID>, "
                 "alta-ws <WS_ID> <ubicación>, alta-fo <FO_ID> <nombre>"
             )
     except Exception as exc:
@@ -1439,6 +1541,7 @@ def estado_para_web():
             "operario": tele.get("op_id") or "-",
             "litros_totales": round(float(litros_totales.get(ws_id) or 0.0), 2),
             "registrada": ws_id in registradas,
+            "clave": estado_clave(ws_id),
         })
     with lock_log:
         mensajes = list(log_mensajes)[-25:]
@@ -1460,7 +1563,7 @@ def ejecutar_comando_web(datos):
         print(f"[WEB] {respuesta}")
         return [respuesta]
     ws_id = str(datos.get("ws_id", "")).strip().upper() or "ALL"
-    if accion not in ("regar", "bloquear", "activar", "parar"):
+    if accion not in ("regar", "bloquear", "activar", "parar", "revocar"):
         return ["[ADMIN] Acción no válida."]
     if ws_id != "ALL" and get_estado_estacion(ws_id) is None:
         return [f"[ADMIN] La estación {ws_id} no existe."]
@@ -1518,7 +1621,7 @@ PAGINA_PANEL = r"""<!doctype html>
   button { cursor:pointer; border:1px solid var(--borde); background:#16303d; color:var(--texto);
            border-radius:7px; padding:6px 10px; font-size:13px; }
   button:hover { border-color:var(--acento); } button:disabled { opacity:.4; cursor:not-allowed; }
-  button.regar { border-color:#246b48; } button.bloquear { border-color:#7a4d1d; } button.activar { border-color:#246b48; } button.parar { border-color:#2b5d7a; }
+  button.regar { border-color:#246b48; } button.bloquear { border-color:#7a4d1d; } button.activar { border-color:#246b48; } button.parar { border-color:#2b5d7a; } button.revocar { border-color:#7a2b4f; }
   input[type=text] { background:#0b1418; color:var(--texto); border:1px solid var(--borde);
                      border-radius:7px; padding:6px; font-size:13px; max-width:100%; }
   input[type=number] { width:62px; background:#0b1418; color:var(--texto); border:1px solid var(--borde);
@@ -1671,6 +1774,8 @@ function pintar(datos) {
     const tarjeta = el("div", {class:"ws " + clase(s.estado)}, [
       el("div", {class:"cab"}, [el("span", {class:"id", text:s.id}), el("span", {class:"ubi", text:s.ubicacion})]),
       s.registrada ? el("span") : el("div", {class:"noreg", text:"NO REGISTRADA (dada de baja en el Registry)"}),
+      s.clave === "REVOCADA" ? el("div", {class:"noreg", text:"CLAVE REVOCADA: el Monitor tiene que volver a autenticarse"})
+        : s.clave === "INCORRECTA" ? el("div", {class:"noreg", text:"CLAVE INCORRECTA: no se entiende lo que manda"}) : el("span"),
       el("span", {class:"estado", text:TEXTO[s.estado] || s.estado}),
       el("div", {class:"datos"}, [
         el("div", {}, [document.createTextNode("Caudal"), el("b", {text: s.caudal.toFixed(2) + " l/min"})]),
@@ -1684,6 +1789,7 @@ function pintar(datos) {
         el("button", {class:"bloquear", onclick: () => orden("bloquear", s.id)}, [document.createTextNode("⛔ Bloquear")]),
         el("button", {class:"activar", onclick: () => orden("activar", s.id)}, [document.createTextNode("✅ Activar")]),
         el("button", {class:"parar", onclick: () => orden("parar", s.id)}, [document.createTextNode("⏹ Parar")]),
+        el("button", {class:"revocar", onclick: () => orden("revocar", s.id)}, [document.createTextNode("🔑 Revocar clave")]),
       ]),
     ]);
     cont.appendChild(tarjeta);
@@ -1904,6 +2010,8 @@ def api_estaciones():
 
 #ACTIVA, INCORRECTA (llegan mensajes que no se pueden descifrar) o SIN_CLAVE
 def estado_clave(ws_id):
+    if ws_id in claves_revocadas:
+        return "REVOCADA"
     if ws_id in estaciones_clave_mala:
         return "INCORRECTA"
     return "ACTIVA" if obtener_clave_ws(ws_id) else "SIN_CLAVE"
@@ -2215,6 +2323,10 @@ if __name__ == "__main__":
     # Par RSA de la Central (central_privada.pem y central_publica.pem en DATA_DIR)
     if claves_central.asegurar_par_central():
         print("[CENTRAL] Par de claves RSA de la Central creado.")
+    # La pública se guarda en la base de datos (en WM_BD: PUT /central/publica) para
+    # que el Registry la pueda dar en el alta. Se hace en cada arranque: si el par
+    # se ha regenerado, la base de datos queda con la nueva. La privada no sale de aquí
+    guardar_clave_publica_central(claves_central.leer_publica_pem())
     auditar("ARRANQUE", "Central arrancada",
             datos={"puerto_sockets": socket_port, "kafka": kafka_server, "puerto_web": web_port})
     print("\n--- Estado inicial de estaciones (BD) ---")

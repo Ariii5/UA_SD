@@ -7,7 +7,9 @@
 #  Rutas (JSON):
 #    POST   /registry/estaciones       Alta. Body {"id": "WS-05", "ubicacion": "Parque Norte"}
 #                                      201 {"id", "token", "clave_publica_central"}
-#                                      409 ya registrada · 400 datos mal
+#                                      Si ya existe, token nuevo (el anterior deja de valer).
+#                                      409 si la estación está conectada · 400 datos mal
+#  El token caduca a los 30 s y es de un solo uso (lo comprueba la Central)
 #    GET    /registry/estaciones/{id}  ¿Está registrada?   200 · 404 no existe
 #    DELETE /registry/estaciones/{id}  Baja.               200 · 404 no estaba registrada
 #
@@ -39,7 +41,7 @@ import hashlib
 import secrets
 import http.server
 from db_manager import DATA_DIR
-from db_manager import registrar_estacion, get_registro_estacion, baja_estacion, get_hash_token
+from db_manager import registrar_estacion, get_registro_estacion, baja_estacion, obtener_clave_publica_central
 from auditoria import auditar
 import claves_central
 
@@ -58,6 +60,8 @@ MAX_CUERPO = 10_000   # bytes: no leemos peticiones más grandes
 # para echar a su monitor si está conectado. Así no hace falta que este
 # fichero importe WM_Central (se importarían el uno al otro)
 al_dar_de_baja = None
+# Y aquí una que dice si una estación tiene ahora un Monitor conectado
+esta_conectada = lambda ws_id: False
 
 
 # True si la ruta es del Registry (la Central lo mira antes que nada)
@@ -129,16 +133,22 @@ def crear_token():
     return token, sal.hex(), calcular_hash(token, sal).hex()
 
 
-# True si el token es el de esa estación (lo usará la autenticación por socket).
-# Se recalcula el hash con la sal guardada y se compara con hmac.compare_digest,
-# que tarda lo mismo acierte o falle: así no se puede adivinar comparando tiempos
-def comprobar_token(ws_id, token):
-    guardado = get_hash_token(ws_id)
-    if guardado is None or not token:
+# True si el token corresponde a esa sal y ese hash (lo usa la autenticación por
+# socket). Se recalcula el hash con la sal guardada y se compara con
+# hmac.compare_digest, que tarda lo mismo acierte o falle: así no se puede
+# adivinar comparando tiempos
+def token_coincide(token, sal_hex, hash_hex):
+    if not token:
         return False
-    sal_hex, hash_hex = guardado
     calculado = calcular_hash(token, bytes.fromhex(sal_hex))
     return hmac.compare_digest(calculado, bytes.fromhex(hash_hex))
+
+
+# La clave pública de la Central se lee de la base de datos (cuando el Registry
+# vaya en su propio servicio, de WM_BD con GET /central/publica). Si todavía no
+# está guardada, del fichero central_publica.pem
+def clave_publica_central():
+    return obtener_clave_publica_central() or claves_central.leer_publica_pem()
 
 
 # POST /registry/estaciones
@@ -170,21 +180,25 @@ def alta(handler):
         # El monitor manda REG#id#ubicacion: un # dentro de la ubicación rompería ese mensaje
         return error(handler, 400, "La ubicación no puede contener '#'")
 
-    # 3. Darla de alta con un token nuevo (solo guardamos su sal y su hash)
+    # 3. Si la estación está conectada ahora mismo, no se le da otro token: si no,
+    #    cualquiera que sepa su id podría pedir uno y suplantarla. Solo se puede
+    #    volver a empezar con una estación que no está conectada
+    if esta_conectada(ws_id):
+        auditar("REGISTRO_ALTA", f"Token rechazado para {ws_id}: la estación está conectada", nivel="AVISO",
+                quien=ws_id, ip=ip, datos={"ubicacion": ubicacion})
+        return error(handler, 409, "Estación conectada")
+
+    # 4. Alta, o token nuevo si ya existía (solo guardamos su sal y su hash)
     token, sal_hex, hash_hex = crear_token()
     resultado = registrar_estacion(ws_id, ubicacion, sal_hex, hash_hex)
-    if resultado == "ya_registrada":
-        auditar("REGISTRO_ALTA", f"Alta rechazada: {ws_id} ya está registrada", nivel="AVISO",
-                quien=ws_id, ip=ip, datos={"ubicacion": ubicacion, "resultado": resultado})
-        return error(handler, 409, f"La estación {ws_id} ya está registrada")
-
-    auditar("REGISTRO_ALTA", f"{ws_id} dada de alta en el Registry ({ubicacion})",
+    que = "token nuevo para" if resultado == "token_nuevo" else "alta nueva de"
+    auditar("REGISTRO_ALTA", f"Registry: {que} {ws_id} ({ubicacion})",
             quien=ws_id, ip=ip, datos={"ubicacion": ubicacion, "resultado": resultado})
     print(f"[REGISTRY] Alta de {ws_id} ({ubicacion}) desde {ip}: {resultado}")
-    # El token solo viaja aquí, una vez y por HTTPS. Si la estación lo pierde,
-    # tendrá que darse de baja y de alta otra vez para obtener uno nuevo
+    # El token solo viaja aquí, una vez y por HTTPS. Caduca a los 30 s y es de
+    # un solo uso: si caduca o se pierde, se pide otro con otro POST
     return responder(handler, 201, {"id": ws_id, "token": token,
-                                    "clave_publica_central": claves_central.leer_publica_pem()})
+                                    "clave_publica_central": clave_publica_central()})
 
 
 # GET /registry/estaciones/{id}
