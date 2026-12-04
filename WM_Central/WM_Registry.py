@@ -5,47 +5,42 @@
 #  pueden autenticarse después en la Central por socket.
 #
 #  Rutas (JSON):
-#    POST   /registry/estaciones       Alta. Body {"id": "WS-05", "ubicacion": "Parque Norte"}
-#                                      201 {"id", "token", "clave_publica_central"}
-#                                      Si ya existe, token nuevo (el anterior deja de valer).
-#                                      409 si la estación está conectada · 400 datos mal
-#  El token caduca a los 30 s y es de un solo uso (lo comprueba la Central)
+#    POST   /registry/estaciones       Alta o token nuevo. Body {"id": "WS-05", "ubicacion": "Parque Norte"}
+#                                      201 {"id", "token", "clave_publica_central", "resultado"}
+#                                      409 está conectada · 400 datos mal · 503 sin base de datos
 #    GET    /registry/estaciones/{id}  ¿Está registrada?   200 · 404 no existe
 #    DELETE /registry/estaciones/{id}  Baja.               200 · 404 no estaba registrada
 #
-#  Dónde se ejecuta: dentro del proceso de la Central, en el mismo servidor web
-#  que el panel (por eso todas las rutas empiezan por /registry). Motivos:
-#   - En Railway un servicio solo tiene un dominio público y un TCP Proxy: no
-#     se puede publicar un tercer puerto para el Registry.
-#   - Usa la misma base de datos que la Central (el volumen solo se puede
-#     montar en un servicio).
-#   - Escribe en la misma auditoría. Si fuera otro proceso, los dos llevarían
-#     su propio contador seq y se repetirían números.
+#  Dónde se ejecuta: es un programa aparte (su propio servicio en Railway),
+#  así se puede parar sin parar la Central. No toca SQLite: usa db_manager.py,
+#  que pide los datos a WM_BD. La clave pública de la Central también la saca
+#  de WM_BD (la Central la guarda allí al arrancar).
+#  Sus eventos (altas y bajas) se los manda a la Central con POST /eventos de
+#  API_Central, para que salgan en las mismas noticias. Al recibir una baja, la
+#  Central echa al monitor de esa estación si está conectado.
+#
+#  Variables de entorno: WM_BD_URL, WM_BD_TOKEN, WM_CENTRAL_URL (API_Central)
+#  y PORT (Railway) o WM_REGISTRY_PORT (en local, 8443 por defecto).
+#
+#  Uso: python WM_Registry.py
 #
 #  HTTPS (canal seguro entre el Monitor y el Registry), dos formas:
 #   - En Railway: el dominio https://...up.railway.app ya es HTTPS. Railway
 #     pone el certificado y nos pasa la petición en HTTP normal.
 #   - En local / laboratorio: si existen registry.crt y registry.key (los crea
-#     generar_certificado.py), la Central abre ADEMÁS un servidor HTTPS solo
-#     para el Registry en el puerto WM_REGISTRY_HTTPS_PORT (8443 por defecto).
+#     generar_certificado.py), el Registry va por HTTPS con ese certificado.
 #     El Monitor lo llama con verify="registry.crt".
-#   El certificado propio no se puede poner en el servidor web principal:
-#   Railway espera HTTP del contenedor y el panel dejaría de verse.
+#     Si no existen, va por HTTP (es lo que espera Railway).
 # ============================================================
 import json
 import os
 import re
 import ssl
-import hmac
-import hashlib
-import secrets
 import http.server
-from db_manager import DATA_DIR
+import requests
+from db_manager import DATA_DIR, BDNoDisponible
 from db_manager import registrar_estacion, get_registro_estacion, baja_estacion, obtener_clave_publica_central
-from auditoria import auditar
-import claves_central
-
-ITERACIONES_PBKDF2 = 100_000   # cuántas veces se repite el hash: hace muy lento probar tokens a lo bruto
+from tokens import crear_token
 
 PREFIJO = "/registry"
 RUTA_LISTA = PREFIJO + "/estaciones"
@@ -56,12 +51,32 @@ ID_VALIDO = re.compile(r"^[A-Za-z0-9_-]{1,20}$")
 MAX_UBICACION = 60
 MAX_CUERPO = 10_000   # bytes: no leemos peticiones más grandes
 
-# La Central pone aquí una función que se llama al dar de baja una estación,
-# para echar a su monitor si está conectado. Así no hace falta que este
-# fichero importe WM_Central (se importarían el uno al otro)
-al_dar_de_baja = None
-# Y aquí una que dice si una estación tiene ahora un Monitor conectado
-esta_conectada = lambda ws_id: False
+CENTRAL_URL = os.environ.get("WM_CENTRAL_URL", "http://localhost:8080").rstrip("/")
+
+
+#¿Tiene la estación un Monitor conectado a la Central ahora mismo? Se pregunta a
+#la Central (GET /monitores/{id}), que es la única que lo sabe. Si la Central no
+#contesta, no hay nadie conectado a ella: False
+def esta_conectada(ws_id):
+    try:
+        r = requests.get(f"{CENTRAL_URL}/monitores/{ws_id}", timeout=2,
+                         headers={"X-Token": os.environ.get("WM_BD_TOKEN", "")})
+        return bool(r.json().get("conectada"))
+    except (requests.RequestException, ValueError):
+        return False
+
+
+#Manda el evento a la Central (POST /eventos de API_Central) para que salga en
+#las noticias. Si la Central no contesta, se imprime y se sigue: el Registry
+#tiene que funcionar aunque la Central esté caída
+def auditar(tipo, texto, nivel="INFO", quien="REGISTRY", ip="-", datos=None):
+    print(f"[REGISTRY] {nivel} {tipo}: {texto}")
+    evento = {"tipo": tipo, "texto": texto, "nivel": nivel, "quien": quien, "ip": ip, "datos": datos or {}}
+    try:
+        requests.post(f"{CENTRAL_URL}/eventos", json=evento, timeout=2,
+                      headers={"X-Token": os.environ.get("WM_BD_TOKEN", "")})
+    except requests.RequestException:
+        print(f"[REGISTRY] La Central no contesta ({CENTRAL_URL}): el evento no sale en las noticias.")
 
 
 # True si la ruta es del Registry (la Central lo mira antes que nada)
@@ -105,50 +120,17 @@ def atender(handler, metodo):
         if ruta == RUTA_LISTA or coincide:
             return error(handler, 405, f"Método {metodo} no permitido en {ruta}")
         return error(handler, 404, "Ruta no encontrada en el Registry")
+    except BDNoDisponible:
+        return error(handler, 503, "Base de datos no disponible. Prueba dentro de un momento")
     except Exception as e:
-        # Cualquier fallo inesperado: 500 y a la auditoría, sin tirar la Central
+        # Cualquier fallo inesperado: 500 y a la auditoría, sin tirar el Registry
         auditar("ERROR", f"Error en el Registry: {e}", nivel="ERROR", quien="REGISTRY",
                 ip=ip_cliente(handler), datos={"funcion": "WM_Registry.atender", "metodo": metodo,
                                                "ruta": ruta, "error": str(e)})
         return error(handler, 500, "Error interno del Registry")
 
 
-# ------------------------------------------------------------
-#  Token y hash irreversible
-# ------------------------------------------------------------
-
-# Hash del token con su sal: PBKDF2 con SHA-256 repetido 100 000 veces.
-# Es de un solo sentido: con el hash no se puede sacar el token. La sal (16
-# bytes aleatorios, distinta en cada estación) hace que dos tokens iguales
-# den hashes distintos y que no sirvan tablas de hashes precalculadas
-def calcular_hash(token, sal):
-    return hashlib.pbkdf2_hmac("sha256", token.encode("utf-8"), sal, ITERACIONES_PBKDF2)
-
-
-# Crea un token nuevo. Devuelve (token, sal_hex, hash_hex): el token se le da
-# a la estación UNA vez; en la base de datos solo se guardan la sal y el hash
-def crear_token():
-    token = secrets.token_hex(16)   # 32 caracteres hex aleatorios (secrets: aleatoriedad para seguridad)
-    sal = os.urandom(16)
-    return token, sal.hex(), calcular_hash(token, sal).hex()
-
-
-# True si el token corresponde a esa sal y ese hash (lo usa la autenticación por
-# socket). Se recalcula el hash con la sal guardada y se compara con
-# hmac.compare_digest, que tarda lo mismo acierte o falle: así no se puede
-# adivinar comparando tiempos
-def token_coincide(token, sal_hex, hash_hex):
-    if not token:
-        return False
-    calculado = calcular_hash(token, bytes.fromhex(sal_hex))
-    return hmac.compare_digest(calculado, bytes.fromhex(hash_hex))
-
-
-# La clave pública de la Central se lee de la base de datos (cuando el Registry
-# vaya en su propio servicio, de WM_BD con GET /central/publica). Si todavía no
-# está guardada, del fichero central_publica.pem
-def clave_publica_central():
-    return obtener_clave_publica_central() or claves_central.leer_publica_pem()
+# El token y su hash están en tokens.py (los usa también la Central)
 
 
 # POST /registry/estaciones
@@ -180,25 +162,30 @@ def alta(handler):
         # El monitor manda REG#id#ubicacion: un # dentro de la ubicación rompería ese mensaje
         return error(handler, 400, "La ubicación no puede contener '#'")
 
-    # 3. Si la estación está conectada ahora mismo, no se le da otro token: si no,
-    #    cualquiera que sepa su id podría pedir uno y suplantarla. Solo se puede
-    #    volver a empezar con una estación que no está conectada
-    if esta_conectada(ws_id):
-        auditar("REGISTRO_ALTA", f"Token rechazado para {ws_id}: la estación está conectada", nivel="AVISO",
-                quien=ws_id, ip=ip, datos={"ubicacion": ubicacion})
-        return error(handler, 409, "Estación conectada")
+    # 3. La clave pública de la Central (la guarda ella en WM_BD al arrancar)
+    publica = obtener_clave_publica_central()
+    if not publica:
+        return error(handler, 503, "La Central todavía no ha arrancado nunca: no hay clave pública")
 
-    # 4. Alta, o token nuevo si ya existía (solo guardamos su sal y su hash)
+    # 4. Si la estación está conectada ahora mismo, no se le da otro token: si no,
+    #    cualquiera que sepa su id podría pedir uno y suplantarla
+    if esta_conectada(ws_id):
+        auditar("REGISTRO_ALTA", f"Token rechazado: {ws_id} está conectada", nivel="AVISO",
+                quien=ws_id, ip=ip, datos={"ubicacion": ubicacion})
+        return error(handler, 409, f"La estación {ws_id} está conectada: desconéctala antes de pedir otro token")
+
+    # 5. Alta, o token nuevo si ya estaba (el suyo caducó o ya lo usó). Solo
+    #    guardamos su sal y su hash
     token, sal_hex, hash_hex = crear_token()
     resultado = registrar_estacion(ws_id, ubicacion, sal_hex, hash_hex)
-    que = "token nuevo para" if resultado == "token_nuevo" else "alta nueva de"
-    auditar("REGISTRO_ALTA", f"Registry: {que} {ws_id} ({ubicacion})",
-            quien=ws_id, ip=ip, datos={"ubicacion": ubicacion, "resultado": resultado})
-    print(f"[REGISTRY] Alta de {ws_id} ({ubicacion}) desde {ip}: {resultado}")
-    # El token solo viaja aquí, una vez y por HTTPS. Caduca a los 30 s y es de
-    # un solo uso: si caduca o se pierde, se pide otro con otro POST
-    return responder(handler, 201, {"id": ws_id, "token": token,
-                                    "clave_publica_central": clave_publica_central()})
+
+    texto = f"{ws_id} con token nuevo" if resultado == "token_nuevo" else f"{ws_id} dada de alta en el Registry"
+    auditar("REGISTRO_ALTA", f"{texto} ({ubicacion})", quien=ws_id, ip=ip,
+            datos={"ubicacion": ubicacion, "resultado": resultado})
+    # El token solo viaja aquí, una vez y por HTTPS. Caduca a los pocos segundos
+    # y es de un solo uso: para volver a autenticarse hay que pedir otro
+    return responder(handler, 201, {"id": ws_id, "token": token, "clave_publica_central": publica,
+                                    "resultado": resultado})
 
 
 # GET /registry/estaciones/{id}
@@ -215,16 +202,13 @@ def baja(handler, ws_id):
     ip = ip_cliente(handler)
     if not baja_estacion(ws_id):
         return error(handler, 404, f"La estación {ws_id} no está registrada")
+    # La Central, al recibir este evento, echa a su monitor si está conectado
     auditar("REGISTRO_BAJA", f"{ws_id} dada de baja en el Registry", nivel="AVISO", quien=ws_id, ip=ip)
-    print(f"[REGISTRY] Baja de {ws_id} desde {ip}")
-    # Si su monitor está conectado, la Central lo desconecta: ya no puede seguir dando servicio
-    if al_dar_de_baja:
-        al_dar_de_baja(ws_id)
     return responder(handler, 200, {"id": ws_id, "registrada": False})
 
 
 # ------------------------------------------------------------
-#  Servidor HTTPS propio (certificado autofirmado)
+#  Servidor
 # ------------------------------------------------------------
 
 # Rutas del certificado y la clave: las variables de entorno WM_REGISTRY_CERT y
@@ -237,9 +221,8 @@ def rutas_certificado():
     return None, None
 
 
-# Manejador del servidor HTTPS: solo atiende las rutas del Registry
-class ManejadorRegistryHTTPS(http.server.BaseHTTPRequestHandler):
-    detras_de_proxy = False   # aquí la IP es la de la conexión (ver ip_cliente)
+class ManejadorRegistry(http.server.BaseHTTPRequestHandler):
+    detras_de_proxy = True   # con HTTPS propio se pone a False (ver ip_cliente)
 
     def log_message(self, formato, *args):
         pass
@@ -269,15 +252,24 @@ class ManejadorRegistryHTTPS(http.server.BaseHTTPRequestHandler):
         self._atender("DELETE")
 
 
-# Arranca el servidor HTTPS (la Central lo lanza en un hilo).
-# Es un servidor HTTP normal al que se le "envuelve" el socket con TLS:
-# todo lo que pasa por él va cifrado y el cliente puede comprobar el certificado
-def iniciar_https(puerto, cert, clave):
-    servidor = http.server.ThreadingHTTPServer(("0.0.0.0", puerto), ManejadorRegistryHTTPS)
+# Con certificado: el socket del servidor se "envuelve" con TLS y todo lo que
+# pasa por él va cifrado. Sin certificado: HTTP normal (Railway pone el HTTPS)
+if __name__ == "__main__":
+    puerto = int(os.environ.get("PORT") or os.environ.get("WM_REGISTRY_PORT", 8443))
+    servidor = http.server.ThreadingHTTPServer(("0.0.0.0", puerto), ManejadorRegistry)
     servidor.daemon_threads = True
-    contexto = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    contexto.minimum_version = ssl.TLSVersion.TLSv1_2   # nada de versiones viejas e inseguras
-    contexto.load_cert_chain(cert, clave)
-    servidor.socket = contexto.wrap_socket(servidor.socket, server_side=True)
-    print(f"[REGISTRY] Registry con HTTPS propio en https://0.0.0.0:{puerto}{RUTA_LISTA}")
-    servidor.serve_forever()
+    cert, clave = rutas_certificado()
+    if cert:
+        ManejadorRegistry.detras_de_proxy = False
+        contexto = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        contexto.minimum_version = ssl.TLSVersion.TLSv1_2   # nada de versiones viejas e inseguras
+        contexto.load_cert_chain(cert, clave)
+        servidor.socket = contexto.wrap_socket(servidor.socket, server_side=True)
+        print(f"[REGISTRY] Registry con HTTPS propio en https://0.0.0.0:{puerto}{RUTA_LISTA}")
+    else:
+        print(f"[REGISTRY] Registry en http://0.0.0.0:{puerto}{RUTA_LISTA} (sin registry.crt: en Railway ya es HTTPS)")
+    print(f"[REGISTRY] Base de datos: {os.environ.get('WM_BD_URL', 'http://localhost:8090')} | Central: {CENTRAL_URL}")
+    try:
+        servidor.serve_forever()
+    except KeyboardInterrupt:
+        print("\n[REGISTRY] Saliendo.")
