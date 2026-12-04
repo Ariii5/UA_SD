@@ -253,34 +253,26 @@ def get_litros_totales():
 # del token (en hex) y la hora. Devuelve:
 #   "creada"      -> no existía y se ha creado (DESCONECTADA hasta que se conecte)
 #   "reactivada"  -> existía pero estaba dada de baja; vuelve a estar registrada
-#   "token_nuevo" -> ya estaba registrada y no está conectada: se cambia su token
-#                    (el anterior deja de valer). Es lo que pasa si el token caduca
-#   "conectada"   -> está conectada ahora mismo: no se toca nada
-# BEGIN IMMEDIATE bloquea la base de datos hasta el COMMIT: si llegan dos altas
-# iguales a la vez, la segunda espera y ya ve lo que hizo la primera
+#   "token_nuevo" -> ya estaba registrada: se cambia su token (el anterior deja de
+#                    valer). Es lo que pasa si el token caduca o ya se usó
+# Si la estación está conectada no se llega aquí: eso lo comprueba el Registry
+# preguntando a la Central
 def registrar_estacion(ws_id, ubicacion, sal_hex, hash_hex):
-    conn = sqlite3.connect(DB_PATH, isolation_level=None)
+    conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
-    try:
-        cursor.execute("BEGIN IMMEDIATE")
-        cursor.execute("SELECT registrada, estado FROM estaciones WHERE id = ?", (ws_id,))
-        fila = cursor.fetchone()
-        if fila is None:
-            cursor.execute("INSERT INTO estaciones (id, ubicacion, estado, registrada, sal, hash_token, fecha_token) "
-                           "VALUES (?, ?, 'DESCONECTADA', 1, ?, ?, ?)", (ws_id, ubicacion, sal_hex, hash_hex, time.time()))
-            resultado = "creada"
-        elif fila[0] and fila[1] != "DESCONECTADA":
-            resultado = "conectada"
-        else:
-            cursor.execute("UPDATE estaciones SET registrada = 1, ubicacion = ?, sal = ?, hash_token = ?, fecha_token = ? "
-                           "WHERE id = ?", (ubicacion, sal_hex, hash_hex, time.time(), ws_id))
-            resultado = "token_nuevo" if fila[0] else "reactivada"
-        cursor.execute("COMMIT")
-    except Exception:
-        cursor.execute("ROLLBACK")
-        raise
-    finally:
-        conn.close()
+    ahora = time.time()
+    cursor.execute("SELECT registrada FROM estaciones WHERE id = ?", (ws_id,))
+    fila = cursor.fetchone()
+    if fila is None:
+        cursor.execute("INSERT INTO estaciones (id, ubicacion, estado, registrada, sal, hash_token, fecha_token) "
+                       "VALUES (?, ?, 'DESCONECTADA', 1, ?, ?, ?)", (ws_id, ubicacion, sal_hex, hash_hex, ahora))
+        resultado = "creada"
+    else:
+        cursor.execute("UPDATE estaciones SET registrada = 1, ubicacion = ?, sal = ?, hash_token = ?, "
+                       "fecha_token = ? WHERE id = ?", (ubicacion, sal_hex, hash_hex, ahora, ws_id))
+        resultado = "token_nuevo" if fila[0] else "reactivada"
+    conn.commit()
+    conn.close()
     return resultado
 
 
@@ -376,6 +368,17 @@ def existe_operario(op_id):
     return fila is not None
 
 
+# Borra la clave simétrica de una estación (revocar). True si tenía clave
+def borrar_clave_ws(ws_id):
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    cursor.execute("UPDATE estaciones SET clave = NULL WHERE id = ? AND clave IS NOT NULL", (ws_id,))
+    hecho = cursor.rowcount == 1
+    conn.commit()
+    conn.close()
+    return hecho
+
+
 # La Central arranca sin ningún monitor conectado: todas DESCONECTADA (gris)
 def desconectar_todas():
     conn = sqlite3.connect(DB_PATH)
@@ -387,7 +390,7 @@ def desconectar_todas():
 
 # Clave pública de la Central (PEM). La guarda la Central al arrancar y la lee
 # el Registry para dársela a las estaciones
-def guardar_publica_central(pem):
+def guardar_clave_publica_central(pem):
     conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
     cursor.execute("INSERT OR REPLACE INTO config (nombre, valor) VALUES ('central_publica', ?)", (pem,))
@@ -395,7 +398,7 @@ def guardar_publica_central(pem):
     conn.close()
 
 
-def leer_publica_central():
+def obtener_clave_publica_central():
     conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
     cursor.execute("SELECT valor FROM config WHERE nombre = 'central_publica'")
