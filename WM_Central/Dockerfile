@@ -6,14 +6,14 @@ ENV PYTHONUNBUFFERED=1
 WORKDIR /app
 
 # Librerías necesarias: Kafka y Prompt Toolkit (panel interactivo sin parpadeo)
-RUN pip install --no-cache-dir kafka-python==2.2.15 prompt_toolkit cryptography
+RUN pip install --no-cache-dir kafka-python==2.2.15 prompt_toolkit cryptography requests
 
-# Copiar scripts del módulo central
+# Copiar scripts del módulo central (el Registry va en su propia imagen: Dockerfile.registry)
 COPY db_manager.py .
 COPY WM_Central.py .
 COPY cifrado.py .
 COPY auditoria.py .
-COPY WM_Registry.py .
+COPY tokens.py .
 COPY claves_central.py .
 
 # Puerto TCP de escucha para los monitores de estación

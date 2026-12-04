@@ -4,5 +4,5 @@ ENV PYTHONUNBUFFERED=1
 WORKDIR /app
 RUN pip install --no-cache-dir requests
 COPY WM_W.py ciudades.json ./
-# La API key va en "docker run" con -e OPENWEATHER_KEY=...
+# La API key: con -e OPENWEATHER_KEY=... en "docker run", o escribiendo key XXXX en el menú (docker run -it)
 ENTRYPOINT ["python", "WM_W.py"]
