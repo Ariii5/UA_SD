@@ -38,8 +38,9 @@ from prompt_toolkit.layout.dimension import Dimension
 from prompt_toolkit.patch_stdout import patch_stdout
 from prompt_toolkit.widgets import TextArea
 from db_manager import *
+import db_manager
 from auditoria import auditar, obtener_eventos, ultimo_seq_auditoria
-import WM_Registry
+import tokens
 import claves_central
 import ipaddress
 from cryptography.fernet import Fernet
@@ -74,6 +75,18 @@ def auditar_error(donde, error, quien="CENTRAL", ip="-", datos=None):
     if datos:
         detalle.update(datos)
     auditar("ERROR", f"Error en {donde}: {error}", nivel="ERROR", quien=quien, ip=ip, datos=detalle)
+
+
+#db_manager llama aquí cuando WM_BD se cae o vuelve (una vez cada cosa)
+def aviso_bd(disponible):
+    if disponible:
+        auditar("BD_VUELVE", "La base de datos vuelve a estar disponible")
+    else:
+        auditar("ERROR", "Base de datos no disponible. Se sigue con lo último leído",
+                nivel="ERROR", datos={"funcion": "db_manager"})
+
+
+db_manager.al_cambiar_bd = aviso_bd
 
 # Bytes de control del protocolo con los monitores
 ENQ = b'\x05'   # el monitor lo manda al conectarse
@@ -159,20 +172,8 @@ def expulsar_monitor(ws_id):
         except OSError:
             pass   # ya estaba cerrado
 
-
-WM_Registry.al_dar_de_baja = expulsar_monitor
-
-
-def monitor_conectado(ws_id):
-    with lock_monitores:
-        return ws_id in monitores_conectados
-
-
-WM_Registry.esta_conectada = monitor_conectado
-
 TIMEOUT_MONITOR = 6     # si en 6 s no llega nada del monitor (ni un PING), la estación pasa a DESCONECTADA
 TIMEOUT_HANDSHAKE = 10  # tiempo máximo para hacer el saludo y el registro
-
 
 # Qué hacer con cada trama que nos manda un monitor ya registrado.
 # ip es la del monitor, para la auditoría
@@ -286,7 +287,7 @@ def comprobar_trama_registro(linea):
         raise AutenticacionFallida("TOKEN_CADUCADO", "token caducado", ws_id,
                                    texto=f"Token de {ws_id} caducado ({guardado['segundos']:.0f} s)")
     # Se compara su hash con el guardado (el token nunca se guarda)
-    if not WM_Registry.token_coincide(token, guardado["sal"], guardado["hash"]):
+    if not tokens.token_coincide(token, guardado["sal"], guardado["hash"]):
         raise AutenticacionFallida("TOKEN_INCORRECTO", "token incorrecto", ws_id)
     # Un solo uso: en cuanto se usa, se borra
     borrar_token(ws_id)
@@ -367,6 +368,12 @@ def handle_monitor_client(client_socket, client_address):
             # En los fallos la IP es la de la conexión: lo que diga el que llama no es de fiar
             auditar("AUTH_FALLIDA", fallo.texto,
                     nivel="AVISO", quien=fallo.ws_id, ip=ip, datos={"motivo": fallo.motivo})
+            return
+        except BDNoDisponible:
+            #sin base de datos no se puede comprobar el token
+            client_socket.sendall(NACK + b"BD_NO_DISPONIBLE\n")
+            auditar("AUTH_FALLIDA", f"Conexión desde {ip} rechazada: base de datos no disponible",
+                    nivel="AVISO", quien="DESCONOCIDO", ip=ip, datos={"motivo": "BD_NO_DISPONIBLE"})
             return
         except socket.timeout:
             client_socket.sendall(NACK + b"TIMEOUT_REGISTRO\n")
@@ -994,7 +1001,7 @@ def iniciar_kafka(broker):
         # Normalmente es NoBrokersAvailable (Kafka apagado o dirección mal), pero
         # según la versión de Python y de kafka-python puede salir otro error
         # (en Python 3.15: "ValueError: Invalid file object: None"). Sea cual sea,
-        # la Central sigue funcionando con sockets, el panel y el Registry
+        # la Central sigue funcionando con sockets y el panel
         print(f"[CENTRAL-RIEGO] AVISO: no se pudo conectar con Kafka en {broker} ({type(e).__name__}). "
               "Central funcionará solo con sockets.")
         auditar_error("iniciar_kafka", e, datos={"broker": broker})
@@ -2048,8 +2055,8 @@ def api_riegos():
 #   GET  /api/eventos?desde=N -> los eventos de la auditoría con seq mayor que N
 #   /estaciones, /operarios, /riegos, /eventos, /alertas, /clima -> API_Central (ver arriba)
 #   POST /api/comando  -> ejecutar un botón
-#   /registry/...      -> el Registry (WM_Registry.py). Va antes de la contraseña
-#                         del panel: lo usan los monitores, no las personas
+#   POST /eventos      -> eventos del Registry (con X-Token, sin la contraseña del panel)
+#   GET /monitores/{id} -> si una estación tiene Monitor conectado (Registry, con X-Token)
 class ManejadorPanelWeb(http.server.BaseHTTPRequestHandler):
     def log_message(self, formato, *args):
         pass   # sin esto, cada petición (una por segundo) llenaría los logs
@@ -2096,9 +2103,27 @@ class ManejadorPanelWeb(http.server.BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
         self.end_headers()
 
+    #Las rutas internas (las usa el Registry, no las personas) llevan la cabecera
+    #X-Token = WM_BD_TOKEN en vez de la contraseña del panel
+    def _token_interno_ok(self):
+        esperado = os.environ.get("WM_BD_TOKEN", "")
+        if esperado and hmac.compare_digest(self.headers.get("X-Token", "").encode(), esperado.encode()):
+            return True
+        self._json(401, {"mensajes": ["X-Token incorrecto"]})
+        return False
+
+    #GET /monitores/{id}: ¿tiene esa estación un Monitor conectado? (para el Registry)
+    def _get_monitor(self, ws_id):
+        if not self._token_interno_ok():
+            return
+        with lock_monitores:
+            conectada = ws_id.upper() in monitores_conectados
+        self._json(200, {"id": ws_id.upper(), "conectada": conectada})
+
     def do_GET(self):
-        if WM_Registry.es_ruta_registry(self.path):
-            return WM_Registry.atender(self, "GET")
+        ruta = urllib.parse.urlparse(self.path).path.rstrip("/")
+        if ruta.startswith("/monitores/"):
+            return self._get_monitor(ruta[len("/monitores/"):])
         if not self._autorizado():
             return
         if self.path in ("/", "/index.html"):
@@ -2255,15 +2280,29 @@ class ManejadorPanelWeb(http.server.BaseHTTPRequestHandler):
             return self._json(200, {"mensajes": [quitar_alerta_clima(ws_id, ip=ip)]})
         if partes[0] == "clima":
             return self._json(200, {"mensajes": [quitar_clima_manual(ws_id, ip)]})
-        #revocar_clave la hace Sara (semana 3). Hasta que exista, la ruta contesta 501
-        revocar = globals().get("revocar_clave")
-        if revocar is None:
-            return self._json(501, {"mensajes": ["Revocar claves todavía no está hecho"]})
-        self._json(200, {"mensajes": [revocar(ws_id)]})
+        self._json(200, {"mensajes": [revocar_clave(ws_id)]})
+
+    #POST /eventos: el Registry (otro programa) manda aquí sus eventos para que
+    #salgan en las noticias. Lleva la cabecera X-Token = WM_BD_TOKEN
+    def _post_evento(self):
+        if not self._token_interno_ok():
+            return
+        datos = self._leer_body()
+        if datos is None:
+            return
+        nivel = str(datos.get("nivel", "INFO")).upper()
+        evento = auditar(str(datos.get("tipo", "EVENTO")), str(datos.get("texto", "")),
+                         nivel=nivel if nivel in ("INFO", "AVISO", "ERROR") else "INFO",
+                         quien=str(datos.get("quien", "REGISTRY")), ip=str(datos.get("ip", "-")),
+                         datos=datos.get("datos") if isinstance(datos.get("datos"), dict) else None)
+        #al dar de baja una estación, se echa a su monitor si está conectado
+        if evento["tipo"] == "REGISTRO_BAJA":
+            expulsar_monitor(evento["quien"].upper())
+        self._json(200, {"seq": evento["seq"]})
 
     def do_POST(self):
-        if WM_Registry.es_ruta_registry(self.path):
-            return WM_Registry.atender(self, "POST")
+        if urllib.parse.urlparse(self.path).path.rstrip("/") == "/eventos":
+            return self._post_evento()
         if not self._autorizado():
             return
         if self.path != "/api/comando":
@@ -2278,10 +2317,8 @@ class ManejadorPanelWeb(http.server.BaseHTTPRequestHandler):
             self._responder(400, "application/json", json.dumps({"mensajes": [f"[ADMIN ERROR] {e}"]}))
 
 
-    #Lo usan el Registry (la baja) y API_Central
+    #Rutas DELETE de API_Central
     def do_DELETE(self):
-        if WM_Registry.es_ruta_registry(self.path):
-            return WM_Registry.atender(self, "DELETE")
         if not self._autorizado():
             return
         self._api_delete()
@@ -2293,7 +2330,6 @@ def iniciar_panel_web(puerto):
     servidor.daemon_threads = True
     proteccion = "con contraseña" if os.environ.get("WM_PANEL_PASSWORD") else "SIN contraseña"
     print(f"[CENTRAL-WEB] Panel web en http://0.0.0.0:{puerto} ({proteccion})")
-    print(f"[REGISTRY] Registry en http://0.0.0.0:{puerto}{WM_Registry.RUTA_LISTA}")
     servidor.serve_forever()
 
 
@@ -2342,17 +2378,6 @@ if __name__ == "__main__":
 
     # Panel web
     threading.Thread(target=iniciar_panel_web, args=(web_port,), daemon=True).start()
-
-    # Registry con HTTPS propio, solo si hay certificado (python3 generar_certificado.py).
-    # En Railway no hace falta: su dominio ya es HTTPS
-    cert_registry, clave_registry = WM_Registry.rutas_certificado()
-    if cert_registry:
-        puerto_https = int(os.environ.get("WM_REGISTRY_HTTPS_PORT", 8443))
-        threading.Thread(target=WM_Registry.iniciar_https,
-                         args=(puerto_https, cert_registry, clave_registry), daemon=True).start()
-    else:
-        print("[REGISTRY] Sin registry.crt/registry.key: el Registry solo va por el servidor web "
-              "(en Railway ya es HTTPS)")
 
     # Si hay terminal (en local) abrimos el panel de consola. En Railway no hay
     # terminal: entonces Central se queda funcionando solo como servidor
