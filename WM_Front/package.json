@@ -1,0 +1,14 @@
+{
+  "name": "wm_front",
+  "version": "1.0.0",
+  "description": "Front de WaterManagement: panel de control que consume API_Central",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "express": "^4.21.2"
+  },
+  "keywords": ["API", "REST", "SD", "WaterManagement"],
+  "license": "ISC"
+}

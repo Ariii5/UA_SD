@@ -1,0 +1,460 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WaterManagement · Front</title>
+<!-- Configuración que da server.js (dirección de la API, refresco...). Nada escrito a mano aquí -->
+<script src="/config.js"></script>
+<style>
+  :root { --fondo:#0b1418; --panel:#11202a; --borde:#1f3542; --texto:#d7e6ec; --suave:#7f99a6;
+          --verde:#34c77b; --rojo:#ef5350; --naranja:#f39c35; --gris:#7d8b93; --acento:#4fb3d9; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--fondo); color:var(--texto); font-family:"Segoe UI",system-ui,-apple-system,sans-serif; }
+  header { display:flex; flex-wrap:wrap; gap:12px; align-items:center; justify-content:space-between;
+           padding:16px 22px; border-bottom:1px solid var(--borde); }
+  .marca small { display:block; color:var(--suave); font-size:11px; letter-spacing:2px; }
+  .marca b { font-size:20px; } .marca span { color:var(--suave); font-weight:400; }
+  .resumen { display:flex; flex-wrap:wrap; gap:8px; }
+  .chip { padding:4px 11px; border-radius:999px; border:1px solid var(--borde); font-size:13px; white-space:nowrap; }
+  .chip i { display:inline-block; width:9px; height:9px; border-radius:50%; margin-right:6px; }
+  nav { display:flex; flex-wrap:wrap; gap:4px; padding:12px 22px 0; border-bottom:1px solid var(--borde); }
+  nav button { border:1px solid var(--borde); border-bottom:none; border-radius:9px 9px 0 0; background:#0e1b23;
+               color:var(--suave); padding:9px 16px; font-size:14px; cursor:pointer; }
+  nav button.activa { background:var(--panel); color:var(--texto); font-weight:600; }
+  nav .cuenta { margin-left:6px; background:var(--acento); color:#0b1418; border-radius:999px; padding:0 7px; font-size:11px; font-weight:700; }
+  main { padding:18px 22px; }
+  .caja { background:var(--panel); border:1px solid var(--borde); border-radius:12px; padding:14px; }
+  .caja h2 { margin:0 0 12px; font-size:12px; letter-spacing:2px; color:var(--suave); font-weight:600; }
+  .barra { display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin-bottom:12px; }
+  #respuesta { min-height:22px; font-size:13px; color:#9fd3ea; margin:0 22px; padding-top:10px; }
+  button.accion { cursor:pointer; border:1px solid var(--borde); background:#16303d; color:var(--texto);
+                  border-radius:7px; padding:6px 10px; font-size:13px; }
+  button.accion:hover { border-color:var(--acento); }
+  .regar { border-color:#246b48 !important; } .bloquear { border-color:#7a4d1d !important; }
+  .activar { border-color:#246b48 !important; } .parar { border-color:#2b5d7a !important; } .revocar { border-color:#7a2b4f !important; }
+  input { background:#0b1418; color:var(--texto); border:1px solid var(--borde); border-radius:7px; padding:6px; font-size:13px; }
+  input[type=number] { width:70px; }
+  select { background:#0b1418; color:var(--texto); border:1px solid var(--borde); border-radius:7px; padding:6px; font-size:13px; }
+  .estaciones { display:grid; grid-template-columns:repeat(auto-fill,minmax(290px,1fr)); gap:12px; }
+  .ws { border:1px solid var(--borde); border-left:6px solid var(--gris); border-radius:10px; padding:12px; background:#0e1b23; }
+  .ws .cab { display:flex; justify-content:space-between; align-items:baseline; }
+  .ws .id { font-weight:700; font-size:16px; } .ws .ubi { color:var(--suave); font-size:13px; }
+  .estado { display:inline-block; margin:8px 0; padding:3px 10px; border-radius:6px; font-weight:700;
+            font-size:12px; letter-spacing:1px; color:#0b1418; background:var(--gris); }
+  .DISPONIBLE { border-left-color:var(--verde); } .DISPONIBLE .estado { background:var(--verde); }
+  .REGANDO { border-left-color:var(--verde); box-shadow:0 0 0 1px rgba(52,199,123,.35); }
+  .REGANDO .estado { background:var(--verde); animation:parpadeo 1s steps(2,start) infinite; }
+  .AVERIADA { border-left-color:var(--rojo); } .AVERIADA .estado { background:var(--rojo); }
+  .FUERA { border-left-color:var(--naranja); } .FUERA .estado { background:var(--naranja); }
+  @keyframes parpadeo { to { opacity:.25; } }
+  .datos { display:grid; grid-template-columns:repeat(2,1fr); gap:6px 10px; font-size:12px; color:var(--suave); }
+  .datos b { display:block; color:var(--texto); font-size:14px; }
+  .acciones { display:flex; flex-wrap:wrap; gap:6px; margin-top:10px; align-items:center; }
+  .etiqueta { display:inline-block; padding:1px 8px; border-radius:5px; font-size:11px; font-weight:700; letter-spacing:.5px; color:#0b1418; }
+  .e-ok { background:var(--verde); } .e-mal { background:var(--rojo); } .e-aviso { background:var(--naranja); }
+  .e-gris { background:var(--gris); } .e-info { background:var(--acento); }
+  .alerta { margin-top:8px; color:var(--naranja); font-weight:700; font-size:13px; }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  th { text-align:left; color:var(--suave); font-weight:600; font-size:11px; letter-spacing:1px; padding:7px 8px;
+       background:#0e1b23; position:sticky; top:0; }
+  td { padding:7px 8px; border-top:1px solid #15262f; vertical-align:middle; }
+  .mono { font-family:ui-monospace,Menlo,Consolas,monospace; color:var(--suave); }
+  .vacio { padding:18px; text-align:center; color:var(--suave); }
+  .tabla-scroll { max-height:65vh; overflow-y:auto; border:1px solid var(--borde); border-radius:8px; }
+  tr.n-AVISO { background:rgba(243,156,53,.07); } tr.n-ERROR { background:rgba(239,83,80,.11); }
+  tr.nuevo { animation:resalta 2.5s ease-out; }
+  @keyframes resalta { from { background:rgba(79,179,217,.35); } to { background:transparent; } }
+  .oculta { display:none; }
+  footer { padding:0 22px 18px; color:var(--suave); font-size:12px; }
+  .desconexion { color:var(--rojo) !important; font-weight:700; }
+</style>
+</head>
+<body>
+<header>
+  <div class="marca"><small>SAMPLE CITY · PARKS &amp; GARDENS NETWORK</small>
+    <b>WaterManagement <span>· Front</span></b></div>
+  <div class="resumen" id="resumen"></div>
+</header>
+
+<nav id="pestanas">
+  <button data-p="estaciones" class="activa">Estaciones</button>
+  <button data-p="operarios">Operarios</button>
+  <button data-p="riegos">Riegos en curso</button>
+  <button data-p="clima">Clima y alertas</button>
+  <button data-p="noticias">Noticias</button>
+</nav>
+<div id="respuesta"></div>
+
+<main>
+  <!-- ESTACIONES -->
+  <section id="p-estaciones" class="caja">
+    <h2>ESTACIONES DE RIEGO</h2>
+    <div class="barra">
+      <span>Todas:</span>
+      <input type="number" id="seg-ALL" min="1" max="3600" value="20" title="segundos">
+      <button class="accion regar" onclick="regar('ALL')">💧 Regar todas</button>
+      <button class="accion parar" onclick="parar('ALL')">⏹ Parar todas</button>
+      <button class="accion bloquear" onclick="cambiarEstado('ALL','bloquear')">⛔ Bloquear todas</button>
+      <button class="accion activar" onclick="cambiarEstado('ALL','activar')">✅ Activar todas</button>
+    </div>
+    <div class="estaciones" id="lista-estaciones"></div>
+  </section>
+
+  <!-- OPERARIOS -->
+  <section id="p-operarios" class="caja oculta">
+    <h2>OPERARIOS DE CAMPO</h2>
+    <div class="tabla-scroll"><table>
+      <thead><tr><th>ID</th><th>NOMBRE</th><th>CONECTADO</th><th>IP</th><th>RIEGOS EN CURSO</th></tr></thead>
+      <tbody id="tabla-operarios"></tbody>
+    </table></div>
+  </section>
+
+  <!-- RIEGOS -->
+  <section id="p-riegos" class="caja oculta">
+    <h2>RIEGOS EN CURSO</h2>
+    <div class="tabla-scroll"><table>
+      <thead><tr><th>ESTACIÓN</th><th>OPERARIO</th><th>CAUDAL</th><th>VOLUMEN</th><th>TIEMPO</th><th></th></tr></thead>
+      <tbody id="tabla-riegos"></tbody>
+    </table></div>
+  </section>
+
+  <!-- CLIMA -->
+  <section id="p-clima" class="caja oculta">
+    <h2>CLIMA Y ALERTAS (WM_W)</h2>
+    <div class="tabla-scroll"><table>
+      <thead><tr><th>ESTACIÓN</th><th>CIUDAD</th><th>TEMPERATURA</th><th>DESCRIPCIÓN</th><th>ACTUALIZADO</th>
+                 <th>ALERTA</th><th>TEMPERATURA MANUAL</th></tr></thead>
+      <tbody id="tabla-clima"></tbody>
+    </table></div>
+  </section>
+
+  <!-- NOTICIAS -->
+  <section id="p-noticias" class="caja oculta">
+    <h2>NOTICIAS (AUDITORÍA DE LA CENTRAL)</h2>
+    <div class="barra">
+      <select id="f-nivel" onchange="pintarNoticias()">
+        <option value="">Todos los niveles</option><option>INFO</option><option>AVISO</option><option>ERROR</option>
+      </select>
+      <input type="text" id="f-texto" placeholder="Buscar…" oninput="pintarNoticias()" size="22">
+      <span style="flex:1"></span>
+      <span id="cuenta-noticias" class="mono"></span>
+      <button class="accion" id="btn-pausa" onclick="alternarPausa()">⏸ Pausar</button>
+    </div>
+    <div class="tabla-scroll"><table>
+      <thead><tr><th>#</th><th>HORA</th><th>NIVEL</th><th>TIPO</th><th>QUIÉN</th><th>IP</th><th>QUÉ HA PASADO</th></tr></thead>
+      <tbody id="tabla-noticias"></tbody>
+    </table></div>
+  </section>
+</main>
+<footer id="pie">Conectando…</footer>
+
+<script>
+// ------------------------------------------------------------
+//  Configuración (la pone server.js en /config.js)
+// ------------------------------------------------------------
+const CFG = window.WM_CONFIG || { api: "/api", refresco: 1000, central: "?" };
+
+const COLOR_ESTADO = { DISPONIBLE: "var(--verde)", REGANDO: "var(--verde)", AVERIADA: "var(--rojo)",
+                       "FUERA DE SERVICIO": "var(--naranja)", DESCONECTADA: "var(--gris)" };
+const CLAVE = { ACTIVA: ["e-ok", "ACTIVA"], REVOCADA: ["e-mal", "REVOCADA"],
+                INCORRECTA: ["e-aviso", "INCORRECTA"], SIN_CLAVE: ["e-gris", "SIN CLAVE"] };
+
+// Lo último que ha dicho API_Central
+let datos = { estaciones: [], riegos: [], operarios: [], clima: { clima: {}, alertas: {}, manual: {} } };
+let conectado = false;
+let pestana = "estaciones";
+
+// Lo que escribe el usuario en los campos, para no perderlo al repintar cada segundo
+const segundos = {}, temperaturas = {};
+
+// Noticias: se piden solo las nuevas (?desde=último seq)
+const noticias = [];
+let ultimoSeq = 0, pausado = false, sinVer = 0, noLeidas = 0;
+const recien = new Set();
+
+// Crea un elemento. "text" usa textContent: nunca se mete HTML que venga de fuera
+function el(tag, attrs = {}, hijos = []) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k === "text") e.textContent = v;
+    else if (k.startsWith("on")) e[k] = v;
+    else e.setAttribute(k, v);
+  }
+  hijos.forEach(h => e.appendChild(typeof h === "string" ? document.createTextNode(h) : h));
+  return e;
+}
+const etiqueta = (clase, texto) => el("span", { class: "etiqueta " + clase, text: texto });
+const siNo = v => v ? etiqueta("e-ok", "SÍ") : etiqueta("e-gris", "NO");
+const num = (v, d = 2) => (v === null || v === undefined || v === "") ? "—" : Number(v).toFixed(d);
+
+// ------------------------------------------------------------
+//  Llamadas a API_Central (a través de server.js)
+// ------------------------------------------------------------
+async function api(metodo, ruta, cuerpo) {
+  const opciones = { method: metodo, cache: "no-store", headers: {} };
+  if (cuerpo !== undefined) {
+    opciones.headers["Content-Type"] = "application/json";
+    opciones.body = JSON.stringify(cuerpo);
+  }
+  const r = await fetch(CFG.api + ruta, opciones);
+  let json = null;
+  try { json = await r.json(); } catch (e) { /* respuesta que no es JSON */ }
+  return { ok: r.ok, status: r.status, datos: json };
+}
+
+// Botones: llaman a la API y enseñan lo que contesta la Central
+async function accion(metodo, ruta, cuerpo, descripcion) {
+  const resp = document.getElementById("respuesta");
+  resp.textContent = descripcion + "…";
+  try {
+    const r = await api(metodo, ruta, cuerpo);
+    const mensajes = (r.datos && r.datos.mensajes) || [];
+    resp.textContent = mensajes.length ? mensajes.join("  ·  ") : `${descripcion}: ${r.ok ? "hecho" : "error " + r.status}`;
+  } catch (e) {
+    resp.textContent = "✖ No se ha podido contactar con el Front.";
+  }
+  refrescar();
+}
+const regar = ws => accion("POST", `/estaciones/${ws}/riego`,
+                           { segundos: Number(segundos[ws] || 20) }, `Regar ${ws === "ALL" ? "todas" : ws}`);
+const parar = ws => accion("DELETE", `/estaciones/${ws}/riego`, undefined, `Parar ${ws === "ALL" ? "todas" : ws}`);
+const cambiarEstado = (ws, a) => accion("PUT", `/estaciones/${ws}/estado`, { accion: a },
+                                        `${a === "bloquear" ? "Bloquear" : "Activar"} ${ws === "ALL" ? "todas" : ws}`);
+function revocar(ws) {
+  if (!confirm(`¿Revocar la clave de ${ws}? Quedará fuera de servicio hasta que su Monitor se vuelva a autenticar.`)) return;
+  accion("DELETE", `/estaciones/${ws}/clave`, undefined, `Revocar la clave de ${ws}`);
+}
+function ponerTemperatura(ws) {
+  const t = Number(temperaturas[ws]);
+  if (temperaturas[ws] === undefined || temperaturas[ws] === "" || Number.isNaN(t)) {
+    document.getElementById("respuesta").textContent = "Escribe una temperatura (número).";
+    return;
+  }
+  accion("PUT", `/clima/${ws}/manual`, { temperatura: t }, `Temperatura manual de ${ws}`);
+}
+const quitarTemperatura = ws => accion("DELETE", `/clima/${ws}/manual`, undefined, `Quitar la temperatura manual de ${ws}`);
+
+// ------------------------------------------------------------
+//  Pedir los datos cada segundo
+// ------------------------------------------------------------
+async function refrescar() {
+  try {
+    const [est, rie, ope, cli] = await Promise.all(
+      ["/estaciones", "/riegos", "/operarios", "/clima"].map(r => api("GET", r)));
+    if (!est.ok) throw new Error(est.status);
+    datos = { estaciones: est.datos || [], riegos: rie.datos || [], operarios: ope.datos || [],
+              clima: cli.datos || { clima: {}, alertas: {}, manual: {} } };
+    conectado = true;
+  } catch (e) {
+    conectado = false;
+  }
+  pintar();
+}
+
+async function refrescarNoticias() {
+  try {
+    const r = await api("GET", `/eventos?desde=${ultimoSeq}`);
+    if (!r.ok || !Array.isArray(r.datos) || !r.datos.length) return;
+    r.datos.forEach(e => { noticias.push(e); recien.add(e.seq); });
+    ultimoSeq = r.datos[r.datos.length - 1].seq;
+    while (noticias.length > 500) noticias.shift();
+    if (pestana !== "noticias") noLeidas += r.datos.length;
+    if (pausado) sinVer += r.datos.length;
+    pintarPestanas();
+    if (!pausado) pintarNoticias();
+    botonPausa();
+  } catch (e) { /* sin conexión: ya lo dice el pie */ }
+}
+
+// ------------------------------------------------------------
+//  Pintar
+// ------------------------------------------------------------
+// Al repintar se pierde el foco del campo en el que se está escribiendo: lo recuperamos
+function conservarFoco(fn) {
+  const activo = document.activeElement;
+  const id = activo && activo.id, pos = activo && activo.selectionStart;
+  fn();
+  const nuevo = id && document.getElementById(id);
+  if (nuevo && nuevo !== activo) {
+    nuevo.focus();
+    try { if (pos !== null && pos !== undefined) nuevo.setSelectionRange(pos, pos); } catch (e) {}
+  }
+}
+
+function pintar() {
+  pintarResumen();
+  pintarPestanas();
+  conservarFoco(() => {
+    if (pestana === "estaciones") pintarEstaciones();
+    if (pestana === "operarios") pintarOperarios();
+    if (pestana === "riegos") pintarRiegos();
+    if (pestana === "clima") pintarClima();
+  });
+  const pie = document.getElementById("pie");
+  pie.className = conectado ? "" : "desconexion";
+  pie.textContent = conectado
+    ? `API_Central: ${CFG.central} · actualizado ${new Date().toLocaleTimeString()} · se refresca cada segundo`
+    : `✖ Sin conexión con API_Central (${CFG.central}). Reintentando…`;
+}
+
+function pintarResumen() {
+  const cuenta = {};
+  datos.estaciones.forEach(s => cuenta[s.estado] = (cuenta[s.estado] || 0) + 1);
+  const r = document.getElementById("resumen"); r.replaceChildren();
+  Object.keys(COLOR_ESTADO).forEach(est => r.appendChild(
+    el("span", { class: "chip" }, [el("i", { style: `background:${COLOR_ESTADO[est]}` }), `${cuenta[est] || 0} ${est.toLowerCase()}`])));
+  const vivos = datos.operarios.filter(o => o.conectado).length;
+  r.appendChild(el("span", { class: "chip", text: `👷 ${vivos}/${datos.operarios.length} operarios` }));
+}
+
+function pintarPestanas() {
+  const cuentas = { riegos: datos.riegos.length, noticias: noLeidas };
+  document.querySelectorAll("#pestanas button").forEach(b => {
+    const p = b.dataset.p;
+    b.className = p === pestana ? "activa" : "";
+    b.replaceChildren(document.createTextNode(b.textContent.replace(/\d+$/, "").trim()));
+    if (cuentas[p]) b.appendChild(el("span", { class: "cuenta", text: String(cuentas[p]) }));
+  });
+}
+
+// Temperatura que se enseña: la manual si la hay; si no, la de WM_W
+function temperatura(s) {
+  if (s.temperatura_manual !== null && s.temperatura_manual !== undefined) return `${num(s.temperatura_manual, 1)} °C (manual)`;
+  if (s.clima && s.clima.temperatura !== undefined && s.clima.temperatura !== null) return `${num(s.clima.temperatura, 1)} °C`;
+  if (s.clima && s.clima.error) return "error WM_W";
+  return "—";
+}
+
+function pintarEstaciones() {
+  const cont = document.getElementById("lista-estaciones"); cont.replaceChildren();
+  if (!datos.estaciones.length) cont.appendChild(el("div", { class: "vacio", text: conectado ? "No hay estaciones." : "Sin datos." }));
+  datos.estaciones.forEach(s => {
+    const clase = s.estado === "FUERA DE SERVICIO" ? "FUERA" : s.estado;
+    const [cClave, tClave] = CLAVE[s.clave] || ["e-gris", s.clave || "—"];
+    const entrada = el("input", { type: "number", id: "seg-" + s.id, min: "1", max: "3600", title: "segundos" });
+    entrada.value = segundos[s.id] || 20;
+    entrada.oninput = () => segundos[s.id] = entrada.value;
+    const r = s.riego;
+    const hijos = [
+      el("div", { class: "cab" }, [el("span", { class: "id", text: s.id }), el("span", { class: "ubi", text: s.ubicacion })]),
+      el("span", { class: "estado", text: s.estado }),
+      el("div", { class: "datos" }, [
+        el("div", {}, ["Registrada", el("b", {}, [siNo(s.registrada)])]),
+        el("div", {}, ["Autenticada", el("b", {}, [siNo(s.autenticada)])]),
+        el("div", {}, ["Clave", el("b", {}, [etiqueta(cClave, tClave)])]),
+        el("div", {}, ["Total regado", el("b", { text: num(s.litros_totales) + " l" })]),
+        el("div", {}, ["Temperatura", el("b", { text: temperatura(s) })]),
+        el("div", {}, ["Riego", el("b", { text: r ? `${num(r.caudal)} l/min · ${num(r.volumen)} l · ${r.op_id || ""}` : "—" })]),
+      ]),
+    ];
+    if (s.alerta) hijos.push(el("div", { class: "alerta",
+      text: `⚠ Alerta de clima: ${s.alerta.motivo} (${num(s.alerta.temperatura, 1)} °C, ${s.alerta.ciudad || "?"})` }));
+    hijos.push(el("div", { class: "acciones" }, [
+      entrada,
+      el("button", { class: "accion regar", onclick: () => { segundos[s.id] = entrada.value; regar(s.id); } }, ["💧 Regar"]),
+      el("button", { class: "accion parar", onclick: () => parar(s.id) }, ["⏹ Parar"]),
+      el("button", { class: "accion bloquear", onclick: () => cambiarEstado(s.id, "bloquear") }, ["⛔ Bloquear"]),
+      el("button", { class: "accion activar", onclick: () => cambiarEstado(s.id, "activar") }, ["✅ Activar"]),
+      el("button", { class: "accion revocar", onclick: () => revocar(s.id) }, ["🔑 Revocar clave"]),
+    ]));
+    cont.appendChild(el("div", { class: "ws " + clase }, hijos));
+  });
+}
+
+function filaVacia(tbody, columnas, texto) {
+  tbody.appendChild(el("tr", {}, [el("td", { colspan: String(columnas), class: "vacio", text: texto })]));
+}
+
+function pintarOperarios() {
+  const t = document.getElementById("tabla-operarios"); t.replaceChildren();
+  if (!datos.operarios.length) return filaVacia(t, 5, "No hay operarios dados de alta.");
+  datos.operarios.forEach(o => t.appendChild(el("tr", {}, [
+    el("td", { class: "mono", text: o.id }), el("td", { text: o.nombre }),
+    el("td", {}, [o.conectado ? etiqueta("e-ok", "CONECTADO") : etiqueta("e-gris", "DESCONECTADO")]),
+    el("td", { class: "mono", text: o.ip || "—" }),
+    el("td", { text: (o.riegos || []).join(", ") || "—" }),
+  ])));
+}
+
+function pintarRiegos() {
+  const t = document.getElementById("tabla-riegos"); t.replaceChildren();
+  if (!datos.riegos.length) return filaVacia(t, 6, "No hay ningún riego en marcha.");
+  datos.riegos.forEach(r => t.appendChild(el("tr", {}, [
+    el("td", { text: r.ws_id }), el("td", { text: r.op_id }),
+    el("td", { text: num(r.caudal) + " l/min" }), el("td", { text: num(r.volumen) + " l" }),
+    el("td", { text: num(r.transcurrido, 0) + " s" }),
+    el("td", {}, [el("button", { class: "accion parar", onclick: () => parar(r.ws_id) }, ["⏹ Parar"])]),
+  ])));
+}
+
+function pintarClima() {
+  const t = document.getElementById("tabla-clima"); t.replaceChildren();
+  const { clima = {}, alertas = {}, manual = {} } = datos.clima;
+  if (!datos.estaciones.length) return filaVacia(t, 7, "Sin datos.");
+  datos.estaciones.forEach(s => {
+    const c = clima[s.id] || {}, a = alertas[s.id], m = manual[s.id];
+    const esManual = m !== undefined && m !== null;
+    const campo = el("input", { type: "number", step: "0.5", id: "temp-" + s.id, placeholder: "°C" });
+    campo.value = temperaturas[s.id] !== undefined ? temperaturas[s.id] : "";
+    campo.oninput = () => temperaturas[s.id] = campo.value;
+    t.appendChild(el("tr", {}, [
+      el("td", { class: "mono", text: s.id }),
+      el("td", { text: esManual ? "(manual)" : (c.ciudad || "—") }),
+      el("td", { text: esManual ? `${num(m, 1)} °C (manual)` : (c.temperatura !== undefined ? `${num(c.temperatura, 1)} °C` : "—") }),
+      el("td", {}, c.error && !esManual ? [etiqueta("e-mal", "ERROR"), " " + c.error] : [esManual ? "Puesta a mano desde el Front" : (c.descripcion || "—")]),
+      el("td", { class: "mono", text: c.hora || "—" }),
+      el("td", {}, [a ? etiqueta("e-aviso", `${a.motivo} ${num(a.temperatura, 1)} °C`) : etiqueta("e-ok", "SIN ALERTA")]),
+      el("td", {}, [campo, " ",
+        el("button", { class: "accion", onclick: () => ponerTemperatura(s.id) }, ["Poner"]), " ",
+        el("button", { class: "accion", onclick: () => quitarTemperatura(s.id) }, ["Quitar"])]),
+    ]));
+  });
+}
+
+function pintarNoticias() {
+  const nivel = document.getElementById("f-nivel").value;
+  const texto = document.getElementById("f-texto").value.toLowerCase();
+  const visibles = noticias.filter(e => (!nivel || e.nivel === nivel) &&
+    (!texto || `${e.tipo} ${e.quien} ${e.texto}`.toLowerCase().includes(texto)));
+  document.getElementById("cuenta-noticias").textContent = `${visibles.length} de ${noticias.length}`;
+  const t = document.getElementById("tabla-noticias"); t.replaceChildren();
+  if (!visibles.length) filaVacia(t, 7, noticias.length ? "Ninguna noticia coincide con el filtro." : "Todavía no hay noticias.");
+  const COLOR = { INFO: "e-info", AVISO: "e-aviso", ERROR: "e-mal" };
+  visibles.slice().reverse().forEach(e => t.appendChild(el("tr", { class: `n-${e.nivel}` + (recien.has(e.seq) ? " nuevo" : "") }, [
+    el("td", { class: "mono", text: e.seq }),
+    el("td", { class: "mono", text: (e.fecha || "").slice(11, 19), title: e.fecha || "" }),
+    el("td", {}, [etiqueta(COLOR[e.nivel] || "e-gris", e.nivel)]),
+    el("td", { class: "mono", text: e.tipo }), el("td", { text: e.quien }),
+    el("td", { class: "mono", text: e.ip }), el("td", { text: e.texto }),
+  ])));
+  recien.clear();
+}
+
+function alternarPausa() {
+  pausado = !pausado; sinVer = 0; botonPausa();
+  if (!pausado) pintarNoticias();
+}
+function botonPausa() {
+  document.getElementById("btn-pausa").textContent =
+    pausado ? `▶ Reanudar${sinVer ? ` (${sinVer} nuevas)` : ""}` : "⏸ Pausar";
+}
+
+// ------------------------------------------------------------
+//  Pestañas
+// ------------------------------------------------------------
+document.querySelectorAll("#pestanas button").forEach(b => b.onclick = () => {
+  pestana = b.dataset.p;
+  document.querySelectorAll("main > section").forEach(s => s.classList.toggle("oculta", s.id !== "p-" + pestana));
+  if (pestana === "noticias") { noLeidas = 0; pintarNoticias(); }
+  pintar();
+});
+document.getElementById("seg-ALL").oninput = e => segundos["ALL"] = e.target.value;
+
+refrescar();
+refrescarNoticias();
+setInterval(refrescar, CFG.refresco);
+setInterval(refrescarNoticias, CFG.refresco);
+</script>
+</body>
+</html>
