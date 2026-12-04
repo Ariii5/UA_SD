@@ -48,13 +48,13 @@ RUTAS = [
     ("DELETE", "/estaciones/{id}/token", lambda i, b: bd.borrar_token(i)),
     ("GET", "/estaciones/{id}/clave", lambda i, b: bd.obtener_clave_ws(i)),
     ("PUT", "/estaciones/{id}/clave", lambda i, b: bd.guardar_clave_ws(i, b["clave"])),
-    ("DELETE", "/estaciones/{id}/clave", lambda i, b: bd.guardar_clave_ws(i, None)),
+    ("DELETE", "/estaciones/{id}/clave", lambda i, b: bd.borrar_clave_ws(i)),
     ("GET", "/litros", lambda i, b: bd.get_litros_totales()),
     ("GET", "/operarios", lambda i, b: bd.get_operarios()),
     ("POST", "/operarios", lambda i, b: bd.alta_operario(b["id"], b["nombre"])),
     ("GET", "/operarios/{id}", lambda i, b: bd.existe_operario(i) or None),
-    ("GET", "/central/publica", lambda i, b: bd.leer_publica_central()),
-    ("PUT", "/central/publica", lambda i, b: bd.guardar_publica_central(b["pem"])),
+    ("GET", "/central/publica", lambda i, b: bd.obtener_clave_publica_central()),
+    ("PUT", "/central/publica", lambda i, b: bd.guardar_clave_publica_central(b["pem"])),
 ]
 #"/estaciones/{id}/estado" -> ^/estaciones/([^/]+)/estado$
 RUTAS = [(m, re.compile("^" + r.replace("{id}", "([^/]+)") + "$"), f) for m, r, f in RUTAS]

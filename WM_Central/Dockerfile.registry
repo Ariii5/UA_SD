@@ -1,0 +1,9 @@
+﻿# Imagen del Registry (servicio aparte en Railway)
+FROM python:3.12-slim
+ENV PYTHONUNBUFFERED=1
+WORKDIR /app
+RUN pip install --no-cache-dir requests
+COPY db_manager.py tokens.py WM_Registry.py ./
+# Variables: WM_BD_URL, WM_BD_TOKEN, WM_CENTRAL_URL. El puerto lo pone Railway en PORT
+CMD ["python", "WM_Registry.py"]
+ 
