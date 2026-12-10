@@ -1,18 +1,6 @@
-# ============================================================
-#  WM_Central.py - Central del sistema de riego
-#
-#  Qué hace:
-#   - Servidor de sockets para los monitores de las estaciones: los registra
-#     (comprobándolos en SQLite), recibe sus PING y sus avisos de avería y
-#     les manda las órdenes de bloquear y activar
-#   - Kafka: recibe las peticiones de riego de los operarios, comprueba que
-#     la estación está disponible, le manda ABRIR al engine, sigue la
-#     telemetría y al final le manda el resumen al operario
-#   - Panel en la terminal (en local) y panel web (para Railway)
-#   - Comandos de administración: regar, parar, bloquear, activar y dar de alta
-#
-#  Uso: python3 WM_Central.py <puerto_sockets> <ip_kafka:puerto> [puerto_web]
-# ============================================================
+# WM_Central.py - Central del sistema de riego
+# Sockets con los monitores, riegos por Kafka, auditoría, panel y API.
+# Uso: python3 WM_Central.py <puerto_sockets> <ip_kafka:puerto> [puerto_web]
 import sys
 import json
 import io
@@ -51,14 +39,7 @@ import logging
 logging.getLogger("kafka").addHandler(logging.NullHandler())   # para que kafka-python no llene la pantalla de avisos
 
 
-# ------------------------------------------------------------
-#  Errores en la auditoría
-#  Los except de la Central, además de imprimir, registran un evento ERROR
-#  para que el panel (y el Front) puedan enseñarlo.
-#  Si el mismo error se repite (por ejemplo, Kafka caído: el bucle lo
-#  reintenta cada 2 s) solo se registra una vez por minuto, para no llenar
-#  el log con cientos de líneas iguales.
-# ------------------------------------------------------------
+# --- Errores en la auditoría (el mismo error, como mucho una vez por minuto) ---
 REPETIR_ERROR_CADA = 60          # segundos
 lock_errores = threading.Lock()
 ultimos_errores = {}             # {(donde, texto del error): hora en que se registró}
@@ -120,15 +101,12 @@ def colorear_estado(estado: str) -> str:
     return f"{RESET}{estado}"
 
 
-# ============================================================
-#  SOCKETS CON LOS MONITORES
-# ============================================================
+# --- SOCKETS CON LOS MONITORES ---
 
-# Monitores conectados ahora mismo: {"WS-01": socket, ...}
-# Lo usan varios hilos, por eso va con lock
+# Monitores conectados: {"WS-01": socket} (con lock)
 lock_monitores = threading.Lock()
 monitores_conectados = {}
-ip_estaciones = {}   # IP que declaró cada estación en su REG (para auditar lo que llega por Kafka)
+ip_estaciones = {}   # IP declarada en REG de cada estación
 
 
 # IP de la estación para la auditoría: la que declaró al autenticarse
@@ -144,15 +122,11 @@ def ip_sol(sol):
         return ip_ws(sol.get("ws_id"))
     return "-"
 
-# Estaciones que estaban bloqueadas (naranja) cuando les entró una avería.
-# Al arreglarse tienen que volver a naranja, no a verde
+# Bloqueadas cuando se averiaron: al arreglarse vuelven a naranja
 bloqueadas_con_averia = set()
 
 
-# Manda una orden (ORDEN#BLOQUEAR, ORDEN#ACTIVAR) al monitor de una estación.
-# Va cifrada con la clave de la estación: cifrar(clave, {"trama": orden}) + "\n".
-# El texto que da Fernet no tiene saltos de línea, así que el "\n" sigue
-# separando una trama de otra
+# Manda una orden cifrada al monitor de una estación
 def notificar_monitor(ws_id: str, orden: str):
     with lock_monitores:
         sock = monitores_conectados.get(ws_id)
@@ -167,15 +141,11 @@ def notificar_monitor(ws_id: str, orden: str):
             # La orden no ha llegado al monitor (seguramente se acaba de caer)
             auditar_error("notificar_monitor", e, quien=ws_id, datos={"orden": orden})
 
-# Estaciones dadas de baja en el Registry cuyo monitor estamos echando.
-# handle_monitor_client lo mira al salir para registrar el motivo correcto
+# Estaciones dadas de baja cuyo monitor estamos echando
 expulsados = set()
 
 
-# Echa al monitor de una estación (se llama al darla de baja en el Registry).
-# Cierra su socket: el recv de handle_monitor_client termina, y su finally
-# la marca DESCONECTADA como siempre. Si el monitor intenta volver a entrar,
-# la autenticación falla porque ya no está registrada
+# Echa al monitor de una estación (al darla de baja en el Registry)
 def expulsar_monitor(ws_id):
     with lock_monitores:
         sock = monitores_conectados.get(ws_id)
@@ -187,19 +157,15 @@ def expulsar_monitor(ws_id):
         except OSError:
             pass   # ya estaba cerrado
 
-TIMEOUT_MONITOR = 6     # si en 6 s no llega nada del monitor (ni un PING), la estación pasa a DESCONECTADA
+TIMEOUT_MONITOR = 6   # segundos sin nada del monitor para darlo por DESCONECTADA
 TIMEOUT_HANDSHAKE = 10  # tiempo máximo para hacer el saludo y el registro
 
-# Qué hacer con cada trama que nos manda un monitor ya registrado.
-# ip es la del monitor, para la auditoría
+# Qué hacer con cada trama de un monitor ya registrado
 def procesar_trama_monitor(ws_id, texto, ip="-"):
     if texto == "PING":
         return   # solo sirve para saber que el monitor sigue vivo
 
-    # Las dos averías ponen la estación en AVERIADA (rojo); solo cambia qué se
-    # registra en la auditoría:
-    #   ALERT#FUGA         -> el engine contesta KO
-    #   ALERT#ENGINE_CAIDO -> el engine no contesta o se ha desconectado del monitor
+    # FUGA (engine contesta KO) o ENGINE_CAIDO: las dos ponen AVERIADA
     if texto in ("ALERT#FUGA", "ALERT#ENGINE_CAIDO"):
         estado_antes = get_estado_estacion(ws_id)
         if estado_antes == "FUERA DE SERVICIO":
@@ -236,14 +202,11 @@ def procesar_trama_monitor(ws_id, texto, ip="-"):
         print(f"[CENTRAL] Trama desconocida de {ws_id}: {texto!r}")
 
 
-# ------------------------------------------------------------
-#  Autenticación por socket (Release 2)
-# ------------------------------------------------------------
+# --- Autenticación por socket ---
 
-# Relleno RSA para cifrar: OAEP con SHA-256 (el mismo en Central y Monitor).
-# Con OAEP cifrar dos veces lo mismo da resultados distintos
+# Relleno RSA (el mismo en Central y Monitor)
 OAEP = padding.OAEP(mgf=padding.MGF1(algorithm=hashes.SHA256()), algorithm=hashes.SHA256(), label=None)
-MAX_TRAMA_REGISTRO = 16_384   # bytes: la trama REG ocupa unos 1 200; más que esto es basura
+MAX_TRAMA_REGISTRO = 16_384   # bytes máximos de la trama REG
 TOKEN_CADUCIDAD = float(os.environ.get("WM_TOKEN_CADUCIDAD", 30))   # segundos de vida del token
 
 
@@ -255,9 +218,7 @@ class AutenticacionFallida(Exception):
         self.texto = texto or f"{ws_id} rechazada: {frase}"   # lo que sale en la auditoría
 
 
-# Lee del socket hasta el primer "\n". La trama REG ocupa más de 1 024 bytes
-# (lleva una clave pública entera), así que un solo recv(1024) no basta: puede
-# llegar en varios trozos. Devuelve (línea, lo que haya llegado detrás)
+# Lee del socket hasta el primer "\n". Devuelve (línea, lo que sobra)
 def leer_linea(sock, buffer=b""):
     while b"\n" not in buffer:
         if len(buffer) > MAX_TRAMA_REGISTRO:
@@ -270,9 +231,7 @@ def leer_linea(sock, buffer=b""):
     return linea.decode("utf-8", "replace").strip(), resto
 
 
-# Comprueba la trama REG#id#token_cifrado#publica_monitor[#ip] y devuelve
-# (ws_id, clave pública del monitor, ip que declara el monitor o None).
-# Si algo falla lanza AutenticacionFallida con el motivo
+# Comprueba la trama REG. Devuelve (ws_id, pública del monitor, ip) o lanza AutenticacionFallida
 def comprobar_trama_registro(linea):
     partes = linea.split("#")
     if len(partes) not in (4, 5) or partes[0] != "REG":
@@ -316,8 +275,7 @@ def comprobar_trama_registro(linea):
     except Exception:
         raise AutenticacionFallida("FORMATO", "la clave pública del monitor no es válida", ws_id)
 
-    # IP que dice tener el monitor (opcional). Hace falta en Railway: ahí la
-    # conexión llega desde el proxy y client_address no es la IP de la estación
+    # IP que declara el monitor (en Railway la conexión llega desde el proxy)
     ip_declarada = None
     if len(partes) == 5:
         try:
@@ -338,16 +296,12 @@ def ip_de_trama(linea):
         return None
 
 
-# Cada línea que manda el monitor después de autenticarse va cifrada con su
-# clave: cifrar(clave, {"trama": "PING"}). Se descifra con la clave que le dimos.
-#  - No se puede descifrar (la clave del monitor no es la buena): clave_incorrecta,
-#    que la pone FUERA DE SERVICIO y lo apunta en noticias, y la trama se ignora
-#  - Se descifra bien: clave_correcta (si estaba mal, vuelve sola) y se procesa
+# Descifra una línea del monitor y la procesa (si no se puede, clave incorrecta)
 def procesar_linea_cifrada(ws_id, linea, ip):
     if not linea:
         return
     if ws_id in claves_revocadas:
-        return   #sin clave no se puede descifrar: se ignora hasta que se vuelva a autenticar
+        return   # revocada: se ignora hasta que vuelva a autenticarse
     datos = descifrar(obtener_clave_ws(ws_id), linea)
     if not isinstance(datos, dict) or "trama" not in datos:
         clave_incorrecta(ws_id)
@@ -356,20 +310,14 @@ def procesar_linea_cifrada(ws_id, linea, ip):
     procesar_trama_monitor(ws_id, str(datos["trama"]), ip)
 
 
-# Atiende a un monitor. Cada monitor que se conecta tiene su propio hilo
-# ejecutando esta función. Pasos:
-#   1. Saludo: el monitor manda ENQ y le contestamos ACK
-#   2. Autenticación: manda REG#id#token_cifrado#publica_monitor[#ip]\n. Si el
-#      token es bueno le contestamos ACK y CLAVE#<su clave simétrica cifrada>\n
-#   3. Escucha: recibimos sus PING y sus avisos hasta que se desconecte
+# Hilo de cada monitor: saludo ENQ/ACK, autenticación REG y escucha
 def handle_monitor_client(client_socket, client_address):
     ws_id = None
     ip = client_address[0]           # IP del monitor, para la auditoría
-    motivo_salida = "ERROR"          # por qué se va el monitor (se cambia abajo si es por otra cosa)
+    motivo_salida = "ERROR"   # por qué se va el monitor
     print(f"\n[CENTRAL] Conexión TCP entrante desde {client_address}")   # client_address = (IP, puerto)
     try:
-        # Si en 10 s no completa el saludo y el registro, cerramos: una
-        # conexión que no dice nada no puede tener un hilo ocupado para siempre
+        # 10 s como mucho para el saludo y el registro
         client_socket.settimeout(TIMEOUT_HANDSHAKE)
 
         # --- 1. Saludo ---
@@ -391,8 +339,7 @@ def handle_monitor_client(client_socket, client_address):
             linea, resto = leer_linea(client_socket)
             ws_id_pedido, publica_monitor, ip_declarada = comprobar_trama_registro(linea)
         except AutenticacionFallida as fallo:
-            # Detrás del NACK va el motivo, para que el Monitor sepa qué hacer
-            # (con TOKEN_CADUCADO: "Vuelve a registrarte")
+            # Detrás del NACK va el motivo
             client_socket.sendall(NACK + f"{fallo.motivo}\n".encode("utf-8"))
             print(f"[CENTRAL] Autenticación rechazada ({fallo.ws_id}): {fallo.frase}")
             # En los fallos también la IP declarada en REG; la de la conexión va en datos
@@ -423,20 +370,16 @@ def handle_monitor_client(client_socket, client_address):
             if not duplicado:
                 monitores_conectados[ws_id_pedido] = client_socket
         if duplicado:
-            # Ya hay un monitor conectado con este ID: rechazamos al segundo.
-            # Si el primero estaba colgado, a los 6 s sin PING se da por
-            # desconectado y el nuevo podrá entrar en su siguiente intento
+            # Ya hay un monitor con este ID: rechazamos al segundo
             client_socket.sendall(NACK + b"DUPLICADO\n")
             print(f"[CENTRAL] Rechazado: ya hay un Monitor conectado como {ws_id_pedido}.")
             auditar("AUTH_FALLIDA", f"{ws_id_pedido} rechazada: ya hay un monitor conectado con ese ID",
                     nivel="AVISO", quien=ws_id_pedido, ip=ip, datos={"motivo": "DUPLICADO", "ip_conexion": ip_conexion})
             return
-        ws_id = ws_id_pedido   # a partir de aquí el finally la dará por desconectada al salir
+        ws_id = ws_id_pedido   # desde aquí el finally la dará por desconectada
         ip_estaciones[ws_id] = ip   # para auditar con su IP lo que llegue por Kafka
 
-        # --- Clave simétrica de la estación ---
-        # Una nueva en cada autenticación (Fernet: AES-128 + HMAC-SHA256). Se guarda
-        # en la BD y se le manda cifrada con SU clave pública: solo ella la puede leer
+        # --- Clave simétrica nueva, cifrada con la pública del monitor ---
         clave = Fernet.generate_key()
         guardar_clave_ws(ws_id, clave.decode("ascii"))
         clave_cifrada = base64.b64encode(publica_monitor.encrypt(clave, OAEP)).decode("ascii")
@@ -454,9 +397,7 @@ def handle_monitor_client(client_socket, client_address):
         auditar("AUTH_OK", f"{ws_id} autenticada", quien=ws_id, ip=ip,
                 datos={"ip_conexion": ip_conexion, "clave_nueva": True})
 
-        # --- 3. Escucha ---
-        # El monitor manda un PING cada 2 s. Si en 6 s no llega nada (monitor
-        # colgado, red cortada...), salta el timeout y la damos por desconectada
+        # --- 3. Escucha (sin nada en 6 s, se da por desconectada) ---
         client_socket.settimeout(TIMEOUT_MONITOR)
         buffer = resto.decode("utf-8", "replace")
         while True:
@@ -471,8 +412,7 @@ def handle_monitor_client(client_socket, client_address):
                 break   # el monitor ha cerrado la conexión
 
             buffer += msg.decode('utf-8', 'replace')
-            # Cada trama acaba en "\n". Puede que lleguen dos juntas o una a
-            # medias, así que vamos sacando del buffer las que estén completas
+            # Cada trama acaba en "\n": procesamos las completas
             while "\n" in buffer:
                 texto, buffer = buffer.split("\n", 1)
                 procesar_linea_cifrada(ws_id, texto.strip(), ip)
@@ -481,9 +421,7 @@ def handle_monitor_client(client_socket, client_address):
         print(f"[CENTRAL] Incidencia con {ws_id or client_address}: {e}")
         auditar_error("handle_monitor_client", e, quien=ws_id or "DESCONOCIDO", ip=ip)
     finally:
-        # Al salir (por el motivo que sea) quitamos el monitor de la lista y
-        # marcamos la estación como DESCONECTADA. Solo si este socket es el
-        # que teníamos guardado: si es una conexión rechazada, no tocamos nada
+        # Al salir: si es el socket guardado, la estación pasa a DESCONECTADA
         if ws_id:
             with lock_monitores:
                 es_el_actual = monitores_conectados.get(ws_id) is client_socket
@@ -521,19 +459,17 @@ def start_socket_server(port):
         thread.start()
 
 
-# ============================================================
-#  RIEGOS POR KAFKA
-# ============================================================
+# --- RIEGOS POR KAFKA ---
 
 # Topics (tienen que llamarse igual en WM_FO y WM_WS_E)
 TOPIC_SOLICITUDES = "wm_solicitudes"   # Operario/estación -> Central: SOLICITUD, LISTAR
-TOPIC_RESPUESTAS = "wm_respuestas"     # Central -> Operario: INFO, AUTORIZADO, DENEGADO, RESUMEN, LISTADO (y el LATIDO)
+TOPIC_RESPUESTAS = "wm_respuestas"   # Central -> Operario: respuestas y LATIDO
 TOPIC_ORDENES = "wm_ordenes"           # Central -> Engine: ABRIR, CERRAR
-TOPIC_TELEMETRIA = "wm_telemetria"     # Engine -> Central: INICIO, TELEMETRIA, FIN, RECHAZO (Central reenvía la telemetría al operario)
-NUM_PARTICIONES = 3                    #particiones de cada topic. La clave (ws_id u op_id) hace que lo de uno vaya siempre a la misma y llegue en orden
+TOPIC_TELEMETRIA = "wm_telemetria"   # Engine -> Central: INICIO, TELEMETRIA, FIN, RECHAZO
+NUM_PARTICIONES = 3   # particiones de cada topic
 
-TIMEOUT_APERTURA = 5      # segundos que esperamos a que el engine confirme que ha abierto (INICIO)
-TIMEOUT_SIN_NOTICIAS = 8  # segundos sin telemetría de un riego en curso -> lo damos por terminado
+TIMEOUT_APERTURA = 5   # segundos esperando el INICIO del engine
+TIMEOUT_SIN_NOTICIAS = 8   # segundos sin telemetría para dar el riego por terminado
 
 producer = None
 lock_riegos = threading.Lock()   # pendientes y activos los tocan varios hilos
@@ -547,13 +483,12 @@ TIMEOUT_FO = 6   #segundos sin LATIDO_FO para dar un operario por caído
 lock_operarios = threading.Lock()
 operarios_vivos = {}
 
-#Clima que manda WM_W: alertas_clima = {ws_id: {motivo, temperatura, ciudad}}
-#y clima = {ws_id: lo último que ha dicho WM_W de esa estación}
+# Clima que manda WM_W y sus alertas
 lock_clima = threading.Lock()
 alertas_clima = {}
 clima = {}
-fuera_por_clima = set()   #las que hemos puesto en FUERA DE SERVICIO por el clima (no por el admin)
-clima_manual = {}         #temperatura puesta a mano desde el Front: {ws_id: temperatura}
+fuera_por_clima = set()   # puestas en FUERA DE SERVICIO por el clima
+clima_manual = {}   # temperatura puesta a mano desde el Front
 TIMEOUT_WM_W = 15            #segundos sin clima de WM_W para darlo por caído
 ultimo_clima_wm_w = time.time()   #última vez que WM_W mandó clima (o el arranque de Central)
 wm_w_caido = False
@@ -561,8 +496,7 @@ wm_w_caido = False
 #Estaciones de las que llegan mensajes que no se pueden descifrar: {ws_id: estado que tenían antes}
 estaciones_clave_mala = {}
 
-#Estaciones a las que la Central les ha revocado la clave. Hasta que vuelvan a
-#autenticarse no se les puede mandar nada ni se entiende lo que mandan
+# Estaciones con la clave revocada
 claves_revocadas = set()
 
 
@@ -573,16 +507,12 @@ def enviar(topic, mensaje, clave):
     producer.flush(timeout=5)
 
 
-#Clave de cifrado de una estación: la que le dio la Central al autenticarse
-#(obtener_clave_ws). Para probar sin estaciones autenticadas, la variable de
-#entorno WM_CLAVE_PRUEBA. Nunca va en el código
+# Clave de una estación (o WM_CLAVE_PRUEBA)
 def clave_estacion(ws_id):
     return obtener_clave_ws(ws_id) or os.environ.get("WM_CLAVE_PRUEBA")
 
 
-#Manda un mensaje cifrado con la clave de la estación, dentro de un sobre
-#{"ws_id", "cifrado"}. La hora se pone ANTES de cifrar para que el Engine
-#pueda comprobar si la orden es vieja. Devuelve False si la estación no tiene clave
+# Manda un mensaje cifrado a una estación. False si no tiene clave
 def enviar_cifrado(topic, ws_id, mensaje):
     clave = clave_estacion(ws_id)
     if not clave:
@@ -595,13 +525,10 @@ def enviar_cifrado(topic, ws_id, mensaje):
     return True
 
 
-#Abre el sobre de un mensaje que llega por Kafka. Devuelve el mensaje, o
-#None si hay que ignorarlo. Lo de los operarios no va cifrado; lo de los
-#Engines sí, y si no se puede descifrar es que la clave no es la buena
+# Abre el sobre de un mensaje de Kafka. None si hay que ignorarlo
 def abrir_sobre(topic, m):
     if "cifrado" not in m:
-        #Un Engine siempre cifra: si llega telemetría o un riego manual sin
-        #cifrar, alguien se está haciendo pasar por una estación
+        # Un Engine siempre cifra: sin cifrar es sospechoso
         if topic == TOPIC_TELEMETRIA or str(m.get("op_id", "")).startswith("MANUAL-"):
             print(f"[CENTRAL-RIEGO] Ignorado un mensaje de estación sin cifrar: {m.get('tipo')} de {m.get('ws_id')}")
             auditar("MENSAJE_NO_DESCIFRABLE", f"Mensaje sin cifrar de {m.get('ws_id')} ignorado",
@@ -617,15 +544,13 @@ def abrir_sobre(topic, m):
     return datos
 
 
-#Llega algo de una estación que no se puede descifrar: se ignora, se apunta
-#y la estación pasa a FUERA DE SERVICIO (solo la primera vez).
-#La usa también el socket con el Monitor
+# No se puede descifrar: se apunta y la estación pasa a FUERA DE SERVICIO
 def clave_incorrecta(ws_id):
     if ws_id in claves_revocadas:
-        return   #no es que tenga la clave mal: se la hemos quitado nosotros (revocar_clave)
+        return   # se la hemos revocado nosotros
     estado = get_estado_estacion(ws_id)
     if estado is None or ws_id in estaciones_clave_mala:
-        return   #no existe (alguien inventándose un ws_id) o ya estaba apuntada
+        return   # no existe o ya estaba apuntada
     estaciones_clave_mala[ws_id] = estado
     auditar("MENSAJE_NO_DESCIFRABLE",
             f"Mensaje de {ws_id} que no se puede descifrar: clave incorrecta. Estación fuera de servicio",
@@ -634,8 +559,7 @@ def clave_incorrecta(ws_id):
         actualizar_estado_estacion(ws_id, "FUERA DE SERVICIO")
 
 
-#Vuelve a llegar algo bien cifrado de una estación que tenía la clave mal:
-#vuelve al estado de antes sin reiniciar nada
+# Vuelve a cifrar bien: vuelve al estado de antes
 def clave_correcta(ws_id):
     if ws_id not in estaciones_clave_mala:
         return
@@ -648,8 +572,7 @@ def clave_correcta(ws_id):
     auditar("CLAVE_CORRECTA", f"{ws_id} vuelve a cifrar con la clave correcta", quien=ws_id, ip=ip_ws(ws_id))
 
 
-# Manda un mensaje al operario que hizo la petición 'sol'
-#Si la petición es un riego manual de una estación, la respuesta va cifrada
+# Responde al operario de la petición (cifrado si es un riego manual)
 def responder_operario(tipo, sol, mensaje, **extra):
     datos = {"tipo": tipo, "op_id": sol.get("op_id"), "req_id": sol.get("req_id"),
              "ws_id": sol.get("ws_id"), "mensaje": mensaje}
@@ -668,8 +591,7 @@ def denegar(sol, motivo):
     responder_operario("DENEGADO", sol, motivo)
 
 
-# Petición de riego de un operario (o de Central, o manual desde la estación).
-# Comprobamos operario y estación, la reservamos y le mandamos ABRIR al engine
+# Petición de riego: comprueba operario y estación y manda ABRIR
 def procesar_solicitud(sol):
     op_id = sol.get("op_id")
     ws_id = sol.get("ws_id")
@@ -709,8 +631,7 @@ def procesar_solicitud(sol):
                                           "duracion": int(sol.get("duracion", 10))})
 
 
-#Un operario que acaba de arrancar pregunta si tiene riegos en marcha,
-#para volver a enseñar su telemetría
+# Un operario pregunta si tiene riegos en marcha
 def procesar_mis_riegos(sol):
     with lock_riegos:
         riegos = [{"ws_id": ws, "req_id": a["req_id"]} for ws, a in activos.items()
@@ -739,8 +660,7 @@ def procesar_evento_ws(ev):
     tipo = ev.get("tipo")
     ws_id = ev.get("ws_id")
 
-    # El engine ha abierto la válvula: el riego pasa de pendiente a activo
-    # y ahora sí le decimos al operario que está AUTORIZADO
+    # El engine ha abierto: el riego pasa a activo y se AUTORIZA
     if tipo == "INICIO":
         with lock_riegos:
             pend = pendientes.get(ws_id)
@@ -753,7 +673,7 @@ def procesar_evento_ws(ev):
         actualizar_estado_estacion(ws_id, "REGANDO")
         print(f"[CENTRAL-RIEGO] {ws_id} REGANDO para {ev.get('op_id')}")
         auditar("RIEGO_INICIO", f"Riego iniciado en {ws_id} para {ev.get('op_id')}",
-                quien=ws_id, ip=ip_ws(ws_id),   # llega por Kafka: la IP que declaró en REG; la del operario va en datos
+                quien=ws_id, ip=ip_ws(ws_id),   # IP de la estación; la del operario va en datos
                 datos={"op_id": ev.get("op_id"), "ip_operario": ip_sol(pend["sol"]),
                        "req_id": ev.get("req_id"), "duracion": pend["sol"].get("duracion")})
         responder_operario("AUTORIZADO", pend["sol"],
@@ -779,10 +699,7 @@ def procesar_evento_ws(ev):
                 sol = act["sol"]
         print(f"[CENTRAL-RIEGO] {ws_id} | {ev.get('caudal'):5.2f} l/min | "
               f"{ev.get('volumen'):7.2f} l | operario {ev.get('op_id')}")
-        #Se la reenviamos al operario: la telemetría le llega siempre a través
-        #de Central, así que si Central cae, al operario no le llega nada.
-        #A los riegos de Central y a los manuales no (no hay operario que la lea).
-        #Sin flush: llega una por segundo y no queremos frenar este hilo
+        # Se reenvía al operario (no a los riegos de Central ni manuales)
         op = str(sol.get("op_id")) if sol else ""
         if sol and op != "CENTRAL" and not op.startswith("MANUAL-"):
             producer.send(TOPIC_RESPUESTAS, key=op, value={
@@ -802,9 +719,7 @@ def procesar_evento_ws(ev):
         motivo = ev.get("motivo")
         estado_actual = get_estado_estacion(ws_id)
 
-        # Si es un riego que no teníamos apuntado (por ejemplo, terminó mientras
-        # Central estaba caída) no tocamos el estado, eso ya lo dice el monitor.
-        # Solo mandamos el resumen al operario
+        # Riego no apuntado (terminó con la Central caída): solo el resumen
         if not act:
             pass
 
@@ -820,8 +735,7 @@ def procesar_evento_ws(ev):
         elif motivo=="MONITOR_CAIDO":
             actualizar_estado_estacion(ws_id, "DESCONECTADA")
 
-        #Llegó una alerta de clima mientras regaba: el riego ha acabado con
-        #normalidad y ahora pasa a FUERA DE SERVICIO
+        # Alerta de clima durante el riego: ahora FUERA DE SERVICIO
         elif ws_id in alertas_clima:
             fuera_por_clima.add(ws_id)
             actualizar_estado_estacion(ws_id, "FUERA DE SERVICIO")
@@ -832,8 +746,7 @@ def procesar_evento_ws(ev):
         elif estado_actual == "REGANDO":
             actualizar_estado_estacion(ws_id, "DISPONIBLE")
 
-        # Sumamos los litros al total de la estación. También si no teníamos el
-        # riego apuntado (terminó con Central caída): el agua se ha gastado igual
+        # Sumamos los litros al total de la estación
         sumar_litros(ws_id, ev.get("litros"))
 
         print(f"[CENTRAL-RIEGO] {ws_id} FIN de riego ({motivo}): "
@@ -856,12 +769,7 @@ def procesar_evento_ws(ev):
                            motivo=motivo, duracion=ev.get("duracion"), litros=ev.get("litros"))
 
 
-# Hilo que cada segundo revisa dos cosas:
-#  - riegos que mandamos abrir y el engine no ha confirmado en 5 s -> se deniegan
-#  - riegos en marcha de los que no sabemos nada en 8 s (engine caído o FIN
-#    perdido) -> se dan por terminados, para que la estación no se quede
-#    ocupada para siempre
-#WM_W manda clima cada 4 s: si pasan más de 15 s sin nada, se audita (una vez)
+# WM_W manda clima cada 4 s: más de 15 s sin nada se audita (una vez)
 def vigilar_wm_w(ahora):
     global wm_w_caido
     if not wm_w_caido and ahora - ultimo_clima_wm_w > TIMEOUT_WM_W:
@@ -869,6 +777,7 @@ def vigilar_wm_w(ahora):
         auditar("WM_W_NO_DISPONIBLE", "WM_W no disponible. Clima sin actualizar.", nivel="AVISO", quien="WM_W")
 
 
+# Hilo: cada segundo deniega riegos sin confirmar (5 s) y cierra riegos sin noticias (8 s)
 def vigilar_timeouts():
     while True:
         time.sleep(1)
@@ -889,9 +798,7 @@ def vigilar_timeouts():
                 if get_estado_estacion(ws) == "REGANDO":
                     actualizar_estado_estacion(ws, "DISPONIBLE")
                 print(f"[CENTRAL-RIEGO] {ws}: sin noticias del riego en {TIMEOUT_SIN_NOTICIAS}s. Se da por terminado.")
-                # No llegará el FIN, así que hacemos aquí lo que haría la rama FIN de
-                # procesar_evento_ws: sumar los litros que llevaba (la última telemetría)
-                # y registrar el RIEGO_FIN. Es AVISO porque el riego se ha perdido
+                # No llegará el FIN: hacemos lo mismo que la rama FIN
                 litros = round(float(a["volumen"] or 0.0), 2)
                 segundos = round(float(a["transcurrido"] or 0.0), 1)
                 sumar_litros(ws, litros)
@@ -914,18 +821,12 @@ def vigilar_timeouts():
                 auditar("FO_CAIDO", f"El operario {op} no da señales de vida", nivel="AVISO", quien=op, ip=ip)
             vigilar_wm_w(ahora)
         except Exception as e:
-            # Si Kafka está caído, enviar() da error. Con el try el hilo sigue
-            # vivo y lo vuelve a intentar en la siguiente vuelta
+            # Si Kafka está caído, se reintenta en la siguiente vuelta
             print(f"[CENTRAL-RIEGO] Error vigilando timeouts (se reintenta): {e}")
             auditar_error("vigilar_timeouts", e)
 
 
-# Al arrancar Central nos saltamos las peticiones que se quedaron en Kafka
-# mientras estaba apagada (los operarios ya las habrán dado por perdidas).
-# No miramos la hora de los mensajes porque la pone el ordenador que los
-# envía, y en el laboratorio había PCs con el reloj desfasado una hora.
-# La telemetría NO se salta: si un riego terminó con Central caída, su FIN
-# está ahí y hay que procesarlo para mandarle el resumen al operario
+# Al arrancar saltamos las peticiones viejas (la telemetría no)
 def saltar_mensajes_antiguos(consumer):
     telemetria_previa = []
     limite = time.time() + 30
@@ -943,9 +844,7 @@ def saltar_mensajes_antiguos(consumer):
     return telemetria_previa
 
 
-# Hilo que lee de Kafka. Usamos un solo consumidor para peticiones y
-# telemetría: así todo se procesa en orden y en un único hilo, y dos
-# peticiones a la misma estación nunca se cruzan
+# Hilo: un solo consumidor de Kafka, así todo va en orden
 def bucle_kafka(broker):
     consumer = KafkaConsumer(
         bootstrap_servers=[broker],
@@ -1020,8 +919,7 @@ def crear_topics(broker):
         auditar_error("crear_topics", e)
 
 
-# Hilo que publica un LATIDO cada 2 s. Los operarios y los engines lo usan
-# para saber si Central sigue viva
+# Hilo: publica un LATIDO cada 2 s
 def latido():
     while True:
         try:
@@ -1043,10 +941,7 @@ def iniciar_kafka(broker):
             retries=5,
         )
     except Exception as e:
-        # Normalmente es NoBrokersAvailable (Kafka apagado o dirección mal), pero
-        # según la versión de Python y de kafka-python puede salir otro error
-        # (en Python 3.15: "ValueError: Invalid file object: None"). Sea cual sea,
-        # la Central sigue funcionando con sockets y el panel
+        # Kafka no disponible: la Central sigue con sockets y panel
         print(f"[CENTRAL-RIEGO] AVISO: no se pudo conectar con Kafka en {broker} ({type(e).__name__}). "
               "Central funcionará solo con sockets.")
         auditar_error("iniciar_kafka", e, datos={"broker": broker})
@@ -1057,14 +952,9 @@ def iniciar_kafka(broker):
     threading.Thread(target=latido, daemon=True).start()
 
 
-# ============================================================
-#  ÓRDENES DE ADMINISTRACIÓN (punto 11 del enunciado)
-#  Se usan igual desde la consola y desde el panel web.
-#  ws_id puede ser una estación o "ALL" para todas
-# ============================================================
+# --- ÓRDENES DE ADMINISTRACIÓN (ws_id o "ALL") ---
 
-# Iniciar un riego desde Central: se manda una SOLICITUD como si fuéramos un
-# operario (con op_id "CENTRAL"), así pasa por las mismas comprobaciones
+# Riego desde la Central: una SOLICITUD con op_id "CENTRAL"
 def admin_forzar_riego(ws_id: str, duracion: int = 20, publicar_mensaje=None):
     estaciones = get_estaciones()
     destinos = [e[0] for e in estaciones] if ws_id.lower() == "all" else [ws_id]
@@ -1097,11 +987,7 @@ def admin_forzar_riego(ws_id: str, duracion: int = 20, publicar_mensaje=None):
             print(mensaje)
 
 
-# Bloquear: pasa a FUERA DE SERVICIO (naranja) y corta el riego si lo hay.
-#  - DISPONIBLE o REGANDO -> se bloquea
-#  - AVERIADA -> sigue en rojo, pero cuando se arregle quedará en naranja
-#  - DESCONECTADA o no existe -> no se toca
-# Devuelve un texto con lo que ha pasado para enseñarlo en pantalla
+# Bloquear: pasa a FUERA DE SERVICIO y corta el riego
 def admin_bloquear_estacion(ws_id: str):
     estaciones = get_estaciones()
     destinos = [e[0] for e in estaciones] if ws_id.lower() == "all" else [ws_id]
@@ -1143,8 +1029,7 @@ def admin_bloquear_estacion(ws_id: str):
     return "[ADMIN] " + " ".join(resultado)
 
 
-# Activar: solo para las que están en FUERA DE SERVICIO, que vuelven a DISPONIBLE.
-# Las demás (averiadas, desconectadas...) no se tocan
+# Activar: de FUERA DE SERVICIO a DISPONIBLE
 def admin_activar_estacion(ws_id: str):
     estaciones = get_estaciones()
     destinos = [e[0] for e in estaciones] if ws_id.lower() == "all" else [ws_id]
@@ -1178,16 +1063,10 @@ def admin_activar_estacion(ws_id: str):
 
 
 # Le dice al engine que cierre la válvula (por ejemplo, al bloquear la estación)
-ESPERA_FIN_AL_REVOCAR = 5   # segundos máximos esperando el FIN del riego antes de borrar la clave
+ESPERA_FIN_AL_REVOCAR = 5   # segundos esperando el FIN antes de borrar la clave
 
 
-# Revocar la clave de una estación (ante una supuesta vulnerabilidad).
-#  1. Si está regando: CERRAR primero y esperar a que llegue el FIN. El FIN llega
-#     cifrado con su clave: si la borráramos antes, no lo podríamos leer
-#  2. Se le avisa al monitor (todavía con su clave) de que se la vamos a quitar
-#  3. Se borra la clave de la base de datos y queda FUERA DE SERVICIO
-# Para volver a funcionar, su Monitor tiene que autenticarse otra vez y recibirá
-# una clave nueva. La usan la consola, el panel y API_Central (DELETE /estaciones/{id}/clave)
+# Revocar la clave: cierra el riego, avisa al monitor y borra la clave
 def revocar_clave(ws_id: str):
     ws_id = ws_id.upper()
     estado = get_estado_estacion(ws_id)
@@ -1224,15 +1103,9 @@ def ordenar_cierre(ws_id, motivo="ORDEN_CENTRAL"):
     enviar_cifrado(TOPIC_ORDENES, ws_id, {"tipo": "CERRAR", "motivo": motivo})
 
 
-# Parar: corta el riego de una estación (o de todas con "all").
-# Solo manda CERRAR al engine; NO cambia el estado. El engine cierra la
-# válvula y manda FIN con motivo PARADA_MANUAL, y la rama FIN de
-# procesar_evento_ws pone la estación en DISPONIBLE y manda el resumen
-# al operario, igual que en un fin normal.
-# Devuelve un texto con lo que ha pasado para enseñarlo en pantalla
+# Parar: manda CERRAR al engine (el estado lo cambia la rama FIN)
 def admin_parar_riego(ws_id: str):
-    # Con "all" paramos las que tienen un riego en marcha (las de activos).
-    # Copiamos las claves dentro del lock porque otro hilo puede cambiar activos
+    # Con "all", las que están regando (copiadas dentro del lock)
     with lock_riegos:
         destinos = list(activos) if ws_id.lower() == "all" else [ws_id]
 
@@ -1258,11 +1131,7 @@ def admin_parar_riego(ws_id: str):
     return "[ADMIN] " + " ".join(resultado)
 
 
-# ============================================================
-#  CLIMA (WM_W avisa por API_Central, o el admin pone la temperatura a mano)
-#  Con alerta (helada o lluvia) la estación no puede regar. Si estaba
-#  regando, el riego acaba con normalidad y después pasa a FUERA DE SERVICIO
-# ============================================================
+# --- CLIMA (alertas de WM_W o temperatura manual) ---
 
 def poner_alerta_clima(ws_id, datos, quien="WM_W", ip="-"):
     with lock_clima:
@@ -1318,8 +1187,7 @@ def guardar_clima(ws_id, datos, ip="-"):
                 quien="WM_W", ip=ip, datos={"ws_id": ws_id})
 
 
-#Temperatura puesta a mano desde el Front. Mientras esté puesta, lo que
-#mande WM_W de esa estación se ignora
+# Temperatura manual: mientras esté, se ignora a WM_W
 def poner_clima_manual(ws_id, temperatura, ip="-"):
     with lock_clima:
         clima_manual[ws_id] = temperatura
@@ -1331,8 +1199,7 @@ def poner_clima_manual(ws_id, temperatura, ip="-"):
     return quitar_alerta_clima(ws_id, quien="ADMIN", ip=ip)
 
 
-#Se quita la temperatura manual: se vuelve a hacer caso a WM_W, que en su
-#siguiente vuelta (4 s) vuelve a mandar el clima real
+# Quitar la temperatura manual: vuelve el clima de WM_W
 def quitar_clima_manual(ws_id, ip="-"):
     with lock_clima:
         temperatura = clima_manual.pop(ws_id, None)
@@ -1353,9 +1220,7 @@ def obtener_telemetria():
                 for ws, d in activos.items()}
 
 
-# ============================================================
-#  PANEL DE LA TERMINAL Y CONSOLA DE ADMINISTRACIÓN
-# ============================================================
+# --- PANEL DE LA TERMINAL Y CONSOLA ---
 
 # Construye el texto del panel. Se vuelve a pintar cada segundo
 def construir_panel():
@@ -1397,9 +1262,7 @@ def construir_panel():
 ID_VALIDO = re.compile(r"^[A-Z0-9_-]{1,20}$")
 
 
-# Alta de una estación. La ubicación tiene que ser exactamente la misma que
-# luego se le pase al monitor, si no Central lo rechazará. No puede llevar
-# '#' porque es el separador de la trama REG#id#ubicacion
+# Alta de una estación (la ubicación no puede llevar '#')
 def admin_alta_estacion(ws_id: str, ubicacion: str) -> str:
     ws_id = ws_id.strip().upper()
     ubicacion = ubicacion.strip().strip('"').strip("'").strip()
@@ -1411,8 +1274,7 @@ def admin_alta_estacion(ws_id: str, ubicacion: str) -> str:
     return f"[ADMIN] Estación {ws_id} ({ubicacion}) {resultado}. Arranca su Monitor con esa misma ubicación."
 
 
-# Alta de un operario. CENTRAL y MANUAL-... no se permiten porque son los
-# op_id que usamos para los riegos de Central y los manuales de la estación
+# Alta de un operario (CENTRAL y MANUAL-... no se permiten)
 def admin_alta_operario(op_id: str, nombre: str) -> str:
     op_id = op_id.strip().upper()
     nombre = nombre.strip().strip('"').strip("'").strip()
@@ -1424,8 +1286,7 @@ def admin_alta_operario(op_id: str, nombre: str) -> str:
     return f"[ADMIN] Operario {op_id} ({nombre}) {resultado}."
 
 
-# Interpreta un comando escrito en la consola (o enviado desde la web) y
-# llama a la función que toque. El resultado se pasa a publicar_mensaje
+# Ejecuta un comando de la consola (o de la web)
 def ejecutar_comando_admin(command: str, publicar_mensaje):
     try:
         partes = command.split()
@@ -1462,12 +1323,9 @@ def ejecutar_comando_admin(command: str, publicar_mensaje):
         auditar_error("ejecutar_comando_admin", exc, datos={"comando": command})
 
 
-# Panel de la terminal (solo cuando Central se lanza en una terminal, en local).
-# Está hecho con prompt_toolkit: arriba el panel, que se repinta cada segundo,
-# una línea con la respuesta al último comando y abajo donde se escribe
+# Panel de la terminal con prompt_toolkit (solo en local)
 def ejecutar_consola_admin():
-    # El panel tiene que dibujarse directamente en la terminal. Si no, todo
-    # lo que dibuja acabaría también en los mensajes del panel web
+    # El panel se dibuja directamente en la terminal
     terminal_real = sys.stdout.destino if isinstance(sys.stdout, SalidaConRegistro) else sys.stdout
     sys.stdout = terminal_real
     entrada = TextArea(height=1, prompt="> ", multiline=False)
@@ -1523,30 +1381,21 @@ def ejecutar_consola_admin():
 
     try:
         with patch_stdout():
-            # patch_stdout cambia sys.stdout. Lo envolvemos otra vez para que los
-            # mensajes sigan llegando al panel web mientras la consola está abierta
+            # Volvemos a envolver stdout para que lleguen los mensajes a la web
             sys.stdout = SalidaConRegistro(sys.stdout)
             app.run()
     finally:
         sys.stdout = SalidaConRegistro(terminal_real)
 
 
-# ============================================================
-#  PANEL WEB
-#  En Railway no hay terminal, así que Central también sirve una página web.
-#  La página pide el estado cada segundo a /api/estado y manda los botones
-#  a /api/comando, que usa las mismas funciones que la consola.
-#  Si existe la variable WM_PANEL_PASSWORD, la página pide contraseña.
-# ============================================================
+# --- PANEL WEB (pide contraseña si hay WM_PANEL_PASSWORD) ---
 
 # Últimos mensajes de la aplicación, para enseñarlos en la web
 lock_log = threading.Lock()
-log_mensajes = collections.deque(maxlen=60)   # deque con maxlen: al llegar a 60 se van borrando los más viejos
+log_mensajes = collections.deque(maxlen=60)   # guarda los 60 últimos
 
 
-# Sustituye a sys.stdout. Cada print de cualquier hilo se sigue escribiendo
-# donde iba (terminal o logs de Railway) y además se guarda en log_mensajes
-# para que la web lo pueda enseñar
+# Sustituye a sys.stdout: imprime y guarda cada línea para la web
 class SalidaConRegistro:
     def __init__(self, destino):
         self.destino = destino
@@ -1607,8 +1456,7 @@ def estado_para_web():
             "estaciones": estaciones, "mensajes": mensajes}
 
 
-# Convierte el botón que se ha pulsado en la web en un comando de la consola
-# y devuelve la respuesta para enseñarla en la página
+# Botón de la web -> comando de la consola
 def ejecutar_comando_web(datos):
     accion = str(datos.get("accion", "")).lower()
     if accion == "alta-ws":
@@ -1640,8 +1488,7 @@ def ejecutar_comando_web(datos):
     return respuestas or [f"[ADMIN] Comando '{comando}' ejecutado."]
 
 
-# Página del panel web (HTML, CSS y JavaScript). Es un texto que el servidor
-# le manda al navegador tal cual
+# Página del panel web (HTML, CSS y JavaScript)
 PAGINA_PANEL = r"""<!doctype html>
 <html lang="es">
 <head>
@@ -2031,26 +1878,12 @@ setInterval(refrescarEventos, 1000);
 """
 
 
-# ============================================================
-#  API_CENTRAL
-#  API REST para el Front y para WM_W. Va en el mismo servidor web que el
-#  panel (mismo hilo y mismo puerto), así en Railway no hace falta otro puerto.
-#    GET    /estaciones          todas las estaciones
-#    GET    /estaciones/{id}     una estación (404 si no existe)
-#    GET    /operarios           operarios, si están conectados, su IP y sus riegos
-#    GET    /riegos              riegos en curso
-#    GET    /eventos?desde=N     eventos de la auditoría con seq mayor que N
-#    GET    /clima               clima, alertas, temperaturas manuales y wm_w_disponible
-#    POST   /estaciones/{id}/riego    body {"segundos": 20} (id ALL = todas)
-#    DELETE /estaciones/{id}/riego    parada manual (id ALL = todas)
-#    PUT    /estaciones/{id}/estado   body {"accion": "bloquear" o "activar"}
-#    DELETE /estaciones/{id}/clave    revocar la clave de la estación
-#    PUT    /alertas/{id}             WM_W: body {"motivo": "HELADA" o "LLUVIA", "temperatura", "ciudad"}
-#    DELETE /alertas/{id}             WM_W: el clima vuelve a ser bueno
-#    PUT    /clima/{id}               WM_W: body {"ciudad", "temperatura", "descripcion"} o {"error"}
-#    PUT    /clima/{id}/manual        Front: body {"temperatura": -2}
-#    DELETE /clima/{id}/manual        Front: vuelve el clima real de WM_W
-# ============================================================
+# --- API_CENTRAL (API REST para el Front y WM_W) ---
+#    GET /estaciones, /estaciones/{id}, /operarios, /riegos, /eventos?desde=N, /clima
+#    POST /estaciones/{id}/riego      DELETE /estaciones/{id}/riego
+#    PUT /estaciones/{id}/estado      DELETE /estaciones/{id}/clave
+#    PUT y DELETE /alertas/{id}       PUT /clima/{id}
+#    PUT y DELETE /clima/{id}/manual
 
 def api_estaciones():
     telemetria = obtener_telemetria()
@@ -2104,20 +1937,12 @@ def api_riegos():
                 for ws, a in activos.items()]
 
 
-# Atiende las peticiones del navegador:
-#   GET  /             -> la página
-#   GET  /api/estado   -> el estado en JSON
-#   GET  /api/eventos?desde=N -> los eventos de la auditoría con seq mayor que N
-#   /estaciones, /operarios, /riegos, /eventos, /alertas, /clima -> API_Central (ver arriba)
-#   POST /api/comando  -> ejecutar un botón
-#   POST /eventos      -> eventos del Registry (con X-Token, sin la contraseña del panel)
-#   GET /monitores/{id} -> si una estación tiene Monitor conectado (Registry, con X-Token)
+# Atiende las peticiones web: página, /api/..., API_Central y rutas del Registry
 class ManejadorPanelWeb(http.server.BaseHTTPRequestHandler):
     def log_message(self, formato, *args):
-        pass   # sin esto, cada petición (una por segundo) llenaría los logs
+        pass   # sin esto, cada petición llenaría los logs
 
-    # Si hay contraseña, el navegador la manda en la cabecera Authorization
-    # (codificada en base64). Si no coincide, devolvemos 401 y el navegador la pide
+    # Contraseña en la cabecera Authorization; si no coincide, 401
     def _autorizado(self):
         clave = os.environ.get("WM_PANEL_PASSWORD")
         if not clave:
@@ -2149,8 +1974,7 @@ class ManejadorPanelWeb(http.server.BaseHTTPRequestHandler):
     def _json(self, codigo, datos):
         self._responder(codigo, "application/json", json.dumps(datos, ensure_ascii=False, default=str))
 
-    #Antes de un POST, PUT o DELETE desde otra web, el navegador pregunta con
-    #OPTIONS si puede. Se contesta sin pedir contraseña
+    # OPTIONS: el navegador pregunta antes de un POST/PUT/DELETE
     def do_OPTIONS(self):
         self.send_response(204)
         self.send_header("Access-Control-Allow-Origin", "*")
@@ -2158,8 +1982,7 @@ class ManejadorPanelWeb(http.server.BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
         self.end_headers()
 
-    #Las rutas internas (las usa el Registry, no las personas) llevan la cabecera
-    #X-Token = WM_BD_TOKEN en vez de la contraseña del panel
+    # Rutas internas del Registry: cabecera X-Token
     def _token_interno_ok(self):
         esperado = os.environ.get("WM_BD_TOKEN", "")
         if esperado and hmac.compare_digest(self.headers.get("X-Token", "").encode(), esperado.encode()):
@@ -2189,8 +2012,7 @@ class ManejadorPanelWeb(http.server.BaseHTTPRequestHandler):
         elif self.path.startswith("/api/estado"):
             self._responder(200, "application/json", json.dumps(estado_para_web()))
         elif self.path.startswith("/api/eventos"):
-            # urlparse separa la ruta de lo que va detrás de "?" y parse_qs lo
-            # convierte en diccionario: "desde=12" -> {"desde": ["12"]}
+            # "desde=12" -> {"desde": ["12"]}
             consulta = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
             try:
                 desde = int(consulta.get("desde", ["0"])[0])
@@ -2245,8 +2067,7 @@ class ManejadorPanelWeb(http.server.BaseHTTPRequestHandler):
         self._json(400, {"mensajes": ["El body tiene que ser un objeto JSON"]})
         return None
 
-    #Trocea la ruta y comprueba la estación. Devuelve (partes, ws_id) o
-    #(partes, None) si ya ha contestado 404
+    # Trocea la ruta y comprueba la estación (None si ya ha contestado 404)
     def _ruta_api(self, permitir_all=False):
         partes = [p for p in urllib.parse.urlparse(self.path).path.split("/") if p]
         ws_id = partes[1].upper() if len(partes) >= 2 else None
@@ -2313,8 +2134,7 @@ class ManejadorPanelWeb(http.server.BaseHTTPRequestHandler):
         guardar_clima(ws_id, datos, ip)
         self._json(200, {"mensajes": ["ok"]})
 
-    #Rutas DELETE de API_Central: parar riego, quitar alerta, quitar
-    #temperatura manual y revocar la clave
+    # Rutas DELETE de API_Central
     def _api_delete(self):
         partes, ws_id = self._ruta_api(permitir_all=True)
         ip = self.client_address[0]
@@ -2337,8 +2157,7 @@ class ManejadorPanelWeb(http.server.BaseHTTPRequestHandler):
             return self._json(200, {"mensajes": [quitar_clima_manual(ws_id, ip)]})
         self._json(200, {"mensajes": [revocar_clave(ws_id)]})
 
-    #POST /eventos: el Registry (otro programa) manda aquí sus eventos para que
-    #salgan en las noticias. Lleva la cabecera X-Token = WM_BD_TOKEN
+    # POST /eventos: eventos del Registry (con X-Token)
     def _post_evento(self):
         if not self._token_interno_ok():
             return
@@ -2388,9 +2207,7 @@ def iniciar_panel_web(puerto):
     servidor.serve_forever()
 
 
-# ============================================================
-#  PROGRAMA PRINCIPAL
-# ============================================================
+# --- PROGRAMA PRINCIPAL ---
 if __name__ == "__main__":
     if len(sys.argv) < 3:
         print("Uso: python3 WM_Central.py <puerto_sockets> <ip_kafka:puerto> [puerto_web]")
@@ -2414,9 +2231,7 @@ if __name__ == "__main__":
     # Par RSA de la Central (central_privada.pem y central_publica.pem en DATA_DIR)
     if claves_central.asegurar_par_central():
         print("[CENTRAL] Par de claves RSA de la Central creado.")
-    # La pública se guarda en la base de datos (en WM_BD: PUT /central/publica) para
-    # que el Registry la pueda dar en el alta. Se hace en cada arranque: si el par
-    # se ha regenerado, la base de datos queda con la nueva. La privada no sale de aquí
+    # La pública se guarda en la base de datos para el Registry
     guardar_clave_publica_central(claves_central.leer_publica_pem())
     auditar("ARRANQUE", "Central arrancada",
             datos={"puerto_sockets": socket_port, "kafka": kafka_server, "puerto_web": web_port})
@@ -2434,8 +2249,7 @@ if __name__ == "__main__":
     # Panel web
     threading.Thread(target=iniciar_panel_web, args=(web_port,), daemon=True).start()
 
-    # Si hay terminal (en local) abrimos el panel de consola. En Railway no hay
-    # terminal: entonces Central se queda funcionando solo como servidor
+    # Con terminal, panel de consola; si no (Railway), solo servidor
     try:
         if sys.stdin and sys.stdin.isatty():
             ejecutar_consola_admin()

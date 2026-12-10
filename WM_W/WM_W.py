@@ -1,22 +1,7 @@
-# ============================================================
-#  WM_W.py - Weather Control Office (oficina meteorológica)
-#
-#  Cada 4 s consulta en OpenWeather el clima de la ciudad de cada estación:
-#   - Si hay HELADA (menos de 0 grados) o LLUVIA, se lo dice a Central con
-#     PUT /alertas/{id} de API_Central; si el clima es bueno, DELETE /alertas/{id}.
-#     Se manda en cada vuelta (si Central ya lo sabía no pasa nada; si se ha
-#     reiniciado y lo ha perdido, en 4 s lo vuelve a tener)
-#   - Además manda el clima (o el error) con PUT /clima/{id} para el Front
-#
-#  Las ciudades están en ciudades.json y se pueden cambiar sin reiniciar:
-#  editando el fichero o desde el menú (escribiendo "WS-01 Teruel").
-#
-#  La API key de OpenWeather (nunca en el código) se lee del fichero
-#  openweather.key, que no se sube a git, o de la variable OPENWEATHER_KEY.
-#  Desde el menú se cambia sin reiniciar: "key XXXX".
-#
-#  Uso: py WM_W.py --api http://localhost:8080 [--ciudades ciudades.json]
-# ============================================================
+# WM_W.py - Oficina meteorológica
+# Cada 4 s consulta el clima de cada estación en OpenWeather y avisa a la
+# Central (HELADA o LLUVIA). API key: openweather.key u OPENWEATHER_KEY.
+# Uso: py WM_W.py --api http://localhost:8080 [--ciudades ciudades.json]
 import os
 import sys
 import json
@@ -25,30 +10,33 @@ import argparse
 import threading
 import requests
 
-INTERVALO = 4    #segundos entre consultas (lo pide el enunciado)
+INTERVALO = 4    # segundos entre consultas
 URL_OPENWEATHER = os.environ.get("OPENWEATHER_URL", "https://api.openweathermap.org/data/2.5/weather")
 LLUVIOSOS = ("Rain", "Drizzle", "Thunderstorm")
 
-api = None              #URL de API_Central
+api = None              # URL de API_Central
 fichero_ciudades = None
 FICHERO_KEY = os.path.join(os.path.dirname(os.path.abspath(__file__)), "openweather.key")
 lock_ciudades = threading.Lock()
-ultimo_clima = {}       #lo último consultado de cada estación: {"WS-01": {...}}
+ultimo_clima = {}       # lo último consultado de cada estación
 
 
-#Lee el fichero cada vez: si alguien lo edita a mano, el cambio se nota en la siguiente vuelta
+# Lee las ciudades del fichero (cada vez, por si se ha editado)
 def leer_ciudades():
     with lock_ciudades:
         try:
             with open(fichero_ciudades, encoding="utf-8") as f:
-                return {ws.upper(): ciudad for ws, ciudad in json.load(f).items()}
+                datos = json.load(f)
+            ciudades = {}
+            for ws, ciudad in datos.items():
+                ciudades[ws.upper()] = ciudad
+            return ciudades
         except (OSError, ValueError) as e:
             print(f"[WM_W] X No se puede leer {fichero_ciudades}: {e}")
             return {}
 
 
-#La API key: del fichero openweather.key o, si no hay, de OPENWEATHER_KEY.
-#Se lee en cada vuelta, así un cambio se nota sin reiniciar
+# API key: del fichero openweather.key o de OPENWEATHER_KEY
 def leer_key():
     try:
         with open(FICHERO_KEY, encoding="utf-8") as f:
@@ -73,8 +61,7 @@ def guardar_ciudad(ws_id, ciudad):
             json.dump(ciudades, f, indent=2, ensure_ascii=False)
 
 
-#Pide el clima de una ciudad. Devuelve un diccionario con temperatura,
-#descripción y alerta (HELADA, LLUVIA o None), o con "error" si no se puede
+# Pide el clima de una ciudad (temperatura, descripción y alerta, o "error")
 def consultar_clima(ciudad, clave):
     try:
         r = requests.get(URL_OPENWEATHER, params={"q": ciudad, "appid": clave, "units": "metric"}, timeout=3)
@@ -90,8 +77,9 @@ def consultar_clima(ciudad, clave):
         return {"ciudad": ciudad, "error": f"OpenWeather contesta {r.status_code}"}
     j = r.json()
     temperatura = j["main"]["temp"]
-    principal = j.get("weather", [{}])[0].get("main", "")
-    descripcion = j.get("weather", [{}])[0].get("description", "")
+    tiempo = j.get("weather", [{}])[0]
+    principal = tiempo.get("main", "")
+    descripcion = tiempo.get("description", "")
     if temperatura < 0:
         alerta = "HELADA"
     elif "rain" in j or principal in LLUVIOSOS:
@@ -101,60 +89,68 @@ def consultar_clima(ciudad, clave):
     return {"ciudad": ciudad, "temperatura": temperatura, "descripcion": descripcion, "alerta": alerta}
 
 
-#Llama a API_Central. Devuelve True si ha contestado bien
+# Llama a API_Central. True si ha contestado bien
 def llamar_api(metodo, ruta, datos=None):
-    clave = os.environ.get("WM_PANEL_PASSWORD")   #si el panel tiene contraseña, la API también
+    clave = os.environ.get("WM_PANEL_PASSWORD")   # contraseña de la API, si tiene
+    autenticacion = None
+    if clave:
+        autenticacion = ("wm_w", clave)
     try:
         r = requests.request(metodo, f"{api}{ruta}", json=datos, timeout=3,
-                             auth=("wm_w", clave) if clave else None)
+                             auth=autenticacion)
         return r.status_code == 200
     except requests.RequestException:
         return False
 
 
-#Texto corto de lo que dice el clima de una estación
+# Texto corto con el clima de una estación
 def resumen(c):
     if "error" in c:
         return f"ERROR: {c['error']}"
     texto = f"{c['temperatura']} grados, {c['descripcion']}"
-    return texto + (f"  <- {c['alerta']}" if c["alerta"] else "")
+    if c["alerta"]:
+        texto = texto + f"  <- {c['alerta']}"
+    return texto
 
 
-#Una vuelta: consulta cada ciudad una sola vez aunque la tengan varias
-#estaciones (el plan gratis de OpenWeather deja 60 consultas por minuto),
-#se lo manda a Central y enseña lo que ha cambiado
 sin_key_avisado = False
 
 
+# Una vuelta: consulta cada ciudad (una vez), avisa a la Central y enseña los cambios
 def comprobar():
     global sin_key_avisado
     clave = leer_key()
     if not clave:
-        if not sin_key_avisado:   #solo una vez, no cada 4 s
+        if not sin_key_avisado:   # solo una vez
             print("[WM_W] X No hay API key de OpenWeather: escribe 'key XXXX' o crea el fichero openweather.key")
             sin_key_avisado = True
         return
     sin_key_avisado = False
     ciudades = leer_ciudades()
-    consultas = {ciudad: consultar_clima(ciudad, clave) for ciudad in set(ciudades.values())}
+    # Cada ciudad se consulta una sola vez aunque la tengan varias estaciones
+    consultas = {}
+    for ciudad in set(ciudades.values()):
+        consultas[ciudad] = consultar_clima(ciudad, clave)
     for ws_id, ciudad in ciudades.items():
         c = consultas[ciudad]
         anterior = ultimo_clima.get(ws_id)
         ultimo_clima[ws_id] = c
         llamar_api("PUT", f"/clima/{ws_id}", c)
         ok = True
-        if "error" not in c:   #sin datos no se cambia la alerta
+        if "error" not in c:   # sin datos no se cambia la alerta
             if c["alerta"]:
                 ok = llamar_api("PUT", f"/alertas/{ws_id}", {"motivo": c["alerta"], "temperatura": c["temperatura"],
                                                               "ciudad": ciudad})
             else:
                 ok = llamar_api("DELETE", f"/alertas/{ws_id}")
         if not ok:
-            c["sin_avisar"] = True   #así se vuelve a enseñar cuando por fin llegue
-        #solo se imprime cuando cambia la alerta, la ciudad, el error o si Central no contesta
-        if anterior and (anterior.get("ciudad"), anterior.get("alerta"), anterior.get("error"), anterior.get("sin_avisar")) == \
-                (c.get("ciudad"), c.get("alerta"), c.get("error"), c.get("sin_avisar")):
-            continue
+            c["sin_avisar"] = True   # para volver a enseñarlo cuando llegue
+        # Solo se imprime si algo ha cambiado
+        if anterior:
+            antes = (anterior.get("ciudad"), anterior.get("alerta"), anterior.get("error"), anterior.get("sin_avisar"))
+            ahora = (c.get("ciudad"), c.get("alerta"), c.get("error"), c.get("sin_avisar"))
+            if antes == ahora:
+                continue
         if "error" in c:
             print(f"[WM_W] X {ws_id} ({ciudad}): {c['error']}")
         elif not ok:
@@ -169,7 +165,7 @@ def bucle_clima():
     while True:
         try:
             comprobar()
-        except Exception as e:   #un error raro no puede parar la oficina
+        except Exception as e:   # un error no puede parar la oficina
             print(f"[WM_W] Error en la consulta: {e}")
         time.sleep(INTERVALO)
 
@@ -178,7 +174,11 @@ def mostrar_estado():
     print("\n  ESTACIÓN  CIUDAD               CLIMA")
     for ws_id, ciudad in sorted(leer_ciudades().items()):
         c = ultimo_clima.get(ws_id)
-        print(f"  {ws_id:<9} {ciudad:<20} {resumen(c) if c else 'sin consultar todavía'}")
+        if c:
+            texto = resumen(c)
+        else:
+            texto = "sin consultar todavía"
+        print(f"  {ws_id:<9} {ciudad:<20} {texto}")
 
 
 def menu():
@@ -204,7 +204,8 @@ def menu():
         if len(partes) != 2:
             print("[WM_W] Formato: <ID> <ciudad>, por ejemplo WS-01 Teruel")
             continue
-        ws_id, ciudad = partes[0].upper(), partes[1].strip()
+        ws_id = partes[0].upper()
+        ciudad = partes[1].strip()
         guardar_ciudad(ws_id, ciudad)
         print(f"[WM_W] {ws_id} ahora está en {ciudad}. Se nota en la siguiente consulta.")
 

@@ -1,21 +1,8 @@
-# ============================================================
-#  WM_WS_E.py - Engine de la estación de riego
-#
-#  Simula la electroválvula y el caudalímetro de la estación:
-#   - Contesta OK o KO a los HEALTH? del monitor (por socket)
-#   - Cuando Central le manda ABRIR (por Kafka) abre la válvula y cada
-#     segundo publica el caudal y los litros que lleva
-#   - Cierra cuando se acaba el tiempo, cuando Central manda CERRAR,
-#     al pulsar una tecla o si se cierra el programa
-#   - Avisa por su terminal si el operario del riego en curso deja de dar señales
-#   - Todo lo que se cruza con Central por Kafka va cifrado con la clave de
-#     la estación (fichero datos/clave_WS-XX.key, que escribe el Monitor)
-#
-#  Teclas: k = avería | o = reparar | a <seg> = riego manual | p = parar
-#
-#  Uso: py WM_WS_E.py <ip_broker:puerto> <ip_monitor> <puerto_monitor>
-#  Ej.: py WM_WS_E.py localhost:9092 127.0.0.1 5001
-# ============================================================
+# WM_WS_E.py - Engine de la estación de riego
+# Simula la electroválvula y el caudalímetro. Contesta OK/KO al Monitor y
+# recibe órdenes de la Central por Kafka (cifradas).
+# Teclas: k = avería | o = reparar | a <seg> = riego manual | p = parar
+# Uso: py WM_WS_E.py <ip_broker:puerto> <ip_monitor> <puerto_monitor>
 import sys
 import socket
 import threading
@@ -28,25 +15,25 @@ from kafka import KafkaProducer, KafkaConsumer
 from kafka.errors import NoBrokersAvailable
 from cifrado import cifrar, descifrar
 import logging
-logging.getLogger("kafka").addHandler(logging.NullHandler())   # para que kafka-python no llene la pantalla de avisos
+logging.getLogger("kafka").addHandler(logging.NullHandler())   # que Kafka no llene la pantalla
 
-simular_fuga = False        # True al pulsar k: contestamos KO al monitor
-monitor_conectado = False   # sin monitor la estación está averiada y no riega
+simular_fuga = False        # True al pulsar k: contestamos KO
+monitor_conectado = False   # sin Monitor no se riega
 
 # Topics de Kafka
 TOPIC_TELEMETRIA = "wm_telemetria"   # Engine -> Central y operarios
 TOPIC_ORDENES = "wm_ordenes"         # Central -> Engine (ABRIR, CERRAR)
-TOPIC_SOLICITUDES = "wm_solicitudes" # Engine -> Central (riego manual desde la estación). También llega el LATIDO_FO de los operarios
+TOPIC_SOLICITUDES = "wm_solicitudes" # Engine -> Central (riego manual) y LATIDO_FO de los operarios
 TOPIC_RESPUESTAS = "wm_respuestas"   # Central -> quien pidió el riego (y el LATIDO)
 
 MAX_ANTIGUEDAD_ORDEN = 4    # las órdenes con más de 4 s se ignoran
-MAX_ANTIGUEDAD_KAFKA = 30   # cualquier mensaje de Kafka más viejo se descarta sin avisar
-TIMEOUT_FO = 6              #segundos sin latido del operario para avisar de que ha caído
-latidos_fo = {}             #última vez que llegó el latido de cada operario: {"FO-01": hora}
-aviso_sin_clave = False     #para no repetir el aviso de "sin clave" cada segundo
-desfase_central = 0.0       # segundos que nuestro reloj va por delante del de Central (se calcula con su LATIDO)
-producer = None             # productor de Kafka, se crea en el main
-ws_id = None                # nuestro ID, nos lo dice el monitor al conectarnos
+MAX_ANTIGUEDAD_KAFKA = 30   # mensajes más viejos se tiran sin avisar
+TIMEOUT_FO = 6              # segundos sin latido del operario
+latidos_fo = {}             # último latido de cada operario
+aviso_sin_clave = False     # para no repetir el aviso de "sin clave"
+desfase_central = 0.0       # diferencia entre nuestro reloj y el de la Central
+producer = None             # productor de Kafka
+ws_id = None                # nuestro ID (nos lo dice el Monitor)
 ultimo_latido = time.time() # última vez que recibimos el LATIDO de Central
 ESPERA_RESPUESTA = 5        # segundos esperando la respuesta a un riego manual
 peticion_pendiente = None   # hora del último "a N" aún sin respuesta
@@ -55,7 +42,7 @@ comunicacion_rota = False      # hubo aviso y aún no ha llegado nada bueno de C
 MSG_NO_COMPRENSIBLE = "[ENGINE] Mensajes con WM_Central no comprensibles."
 
 
-# Avisa (una vez) de que no nos entendemos con Central (clave mala)
+# Avisa (una vez por petición) de que no entendemos a la Central
 def avisar_no_comprensible():
     global aviso_no_comprensible, comunicacion_rota
     comunicacion_rota = True
@@ -64,7 +51,7 @@ def avisar_no_comprensible():
         aviso_no_comprensible = True
 
 
-# Ha llegado algo de Central bien descifrado: si habíamos avisado, lo decimos
+# Llega algo bien descifrado: si habíamos avisado, lo decimos
 def comunicacion_ok():
     global aviso_no_comprensible, comunicacion_rota
     if comunicacion_rota:
@@ -72,14 +59,12 @@ def comunicacion_ok():
         comunicacion_rota = False
     aviso_no_comprensible = False
 
-# Carpeta donde guardamos lo que llevamos regado, por si el programa muere a mitad
+# Carpeta de datos (clave y riego en curso)
 DIR_DATOS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "datos")
 
 
-#Publica un mensaje en Kafka añadiéndole nuestro ID y la hora
-#Va cifrado dentro de un sobre {"ws_id", "cifrado"}: el ws_id va a la vista
-#para que Central sepa con qué clave descifrarlo. Devuelve False si no se ha podido
-def publicar(topic, mensaje): #se llama cada segundo, si esperan la confirmación con flush, el caudalimetro se retrasaria
+# Publica un mensaje cifrado en Kafka: {"ws_id", "cifrado"}. False si no se puede
+def publicar(topic, mensaje):
     global aviso_sin_clave
     mensaje["ws_id"] = ws_id
     mensaje["ts"] = time.time()
@@ -98,9 +83,7 @@ def publicar(topic, mensaje): #se llama cada segundo, si esperan la confirmació
         return False
 
 
-#Clave de cifrado de la estación. Se lee del fichero cada vez que se usa,
-#así si alguien la cambia se nota al momento sin reiniciar. Para probar sin
-#Monitor autenticado, la variable de entorno WM_CLAVE_PRUEBA. Nunca va en el código
+# Clave de la estación (se lee del fichero cada vez, o de WM_CLAVE_PRUEBA)
 def leer_clave():
     try:
         with open(os.path.join(DIR_DATOS, f"clave_{ws_id}.key"), encoding="utf-8") as f:
@@ -113,16 +96,12 @@ def leer_clave():
 
 
 
-#  Fichero del riego en curso (para no perder lo regado)
-# Mientras riega, cada segundo guardamos en datos/riego_WS-XX.json lo que
-# llevamos. Si el programa muere de golpe, al volver a arrancar lo leemos y
-# mandamos a Central el final de ese riego
+# --- Fichero del riego en curso (para no perder lo regado) ---
 def fichero_estado():
     return os.path.join(DIR_DATOS, f"riego_{ws_id}.json")
 
 
-# Primero se escribe en un .tmp y luego se renombra: así nunca queda un
-# fichero a medias si el programa se corta justo mientras escribe
+# Escribe en un .tmp y lo renombra (así nunca queda a medias)
 def guardar_estado(datos):
     os.makedirs(DIR_DATOS, exist_ok=True)
     tmp = fichero_estado() + ".tmp"
@@ -150,20 +129,19 @@ def recuperar_riego():
                                        "duracion": datos["duracion"], "litros": datos["litros"],
                                        "op_id": datos["op_id"], "req_id": datos["req_id"]}):
         print("[ENGINE] No se pudo enviar el estado final; se reintentará en el próximo arranque.")
-        return #sin borrar el fichero, para no perder los litros
+        return   # sin borrar el fichero, para no perder los litros
     try:
-        producer.flush(timeout=5) #es importante que llegue para borrar el estado
+        producer.flush(timeout=5)
         borrar_estado()
     except Exception:
         print("[ENGINE] No se pudo enviar el estado final; se reintentará en el próximo arranque.")
 
 
 
-#Electroválvula y caudalímetro
-CAUDAL_NOMINAL = 12.0   # litros por minuto con la válvula abierta
+# --- Electroválvula y caudalímetro ---
+CAUDAL_NOMINAL = 12.0   # litros por minuto
 
-# 'riego' lo tocan varios hilos (órdenes de Kafka, teclado, caudalímetro),
-# así que siempre se usa con el lock
+# 'riego' lo usan varios hilos: siempre con el lock
 lock = threading.Lock()
 riego = {
     "valvula_abierta": False,
@@ -172,13 +150,13 @@ riego = {
     "caudal": 0.0,        # litros/minuto ahora mismo
     "volumen": 0.0,       # litros acumulados
     "op_id": None,        # operario que pidió el riego
-    "req_id": None,       # id de la petición, para que Central sepa de qué riego hablamos
+    "req_id": None,       # id de la petición
 }
 
 
-# Abre la válvula si se puede. Devuelve (True, "") o (False, motivo del rechazo)
+# Abre la válvula si se puede. Devuelve (True, "") o (False, motivo)
 def abrir_valvula(duracion, op_id=None, req_id=None):
-    with lock: #permite operar sobre riego, cuando deja la función, libera la llave lock
+    with lock:
         if not monitor_conectado:
             return False, "La estación está averiada (sin monitor)"
         if simular_fuga:
@@ -192,22 +170,22 @@ def abrir_valvula(duracion, op_id=None, req_id=None):
         riego["volumen"] = 0.0
         riego["op_id"] = op_id
         riego["req_id"] = req_id
-    print(f"\n[ENGINE] >>> ELECTROVÁLVULA ABIERTA (operario {op_id}, límite {duracion}s)") #aqui se suelta la llave
-    # Avisamos a Central de que hemos abierto (con esto autoriza al operario)
+    print(f"\n[ENGINE] >>> ELECTROVÁLVULA ABIERTA (operario {op_id}, límite {duracion}s)")
+    # Avisamos a la Central de que hemos abierto
     publicar(TOPIC_TELEMETRIA, {"tipo": "INICIO", "duracion_max": duracion,
                                 "op_id": op_id, "req_id": req_id})
     threading.Thread(target=bucle_caudalimetro, daemon=True).start()
     return True, ""
 
 
-# Cierra la válvula y publica el FIN con el motivo, la duración y los litros
+# Cierra la válvula y publica el FIN
 def cerrar_valvula(motivo):
     with lock:
         if not riego["valvula_abierta"]:
-            return #si ya está cerrada no hace nada, para no enviar 2 FIN
+            return   # ya estaba cerrada: no mandamos otro FIN
         riego["valvula_abierta"] = False
         riego["caudal"] = 0.0
-        duracion = round(time.time() - riego["inicio"], 1) #redondeo 1 decimal
+        duracion = round(time.time() - riego["inicio"], 1)
         litros = round(riego["volumen"], 2)
         op_id = riego["op_id"]
         req_id = riego["req_id"]
@@ -218,25 +196,23 @@ def cerrar_valvula(motivo):
                                 "op_id": op_id, "req_id": req_id})
     borrar_estado()
     try:
-        producer.flush(timeout=3)   # forzamos que el FIN salga ya, no se puede perder
+        producer.flush(timeout=3)   # que el FIN salga ya
     except Exception:
-        # Si Kafka va lento el FIN se queda en la cola y se envía en cuanto
-        # se pueda. No dejamos que el error pare el programa
+        # Si Kafka va lento, el FIN sale más tarde
         print("[ENGINE] Aviso: Kafka tarda en confirmar el FIN; se reintentará automáticamente.")
 
 
-# Hilo que funciona mientras la válvula está abierta: cada segundo mide el
-# caudal, suma los litros, lo guarda en el fichero y lo publica
+# Hilo: cada segundo mide el caudal, suma litros, lo guarda y lo publica
 def bucle_caudalimetro():
     while True:
-        time.sleep(1) #cada vuelta espera 1 segundo para no petar la terminal
+        time.sleep(1)
         with lock:
             if not riego["valvula_abierta"]:
-                return #si esta cerrada sale
-            # El caudal varía un poco alrededor de 12 l/min para que parezca real
+                return
+            # Caudal de unos 12 l/min con un poco de variación
             caudal = round(CAUDAL_NOMINAL + random.uniform(-1.5, 1.5), 2)
             riego["caudal"] = caudal
-            riego["volumen"] += caudal / 60      # l/min -> litros en 1 segundo
+            riego["volumen"] += caudal / 60      # litros en 1 segundo
             volumen = riego["volumen"]
             transcurrido = time.time() - riego["inicio"]
             limite = riego["duracion_max"]
@@ -256,28 +232,28 @@ def bucle_caudalimetro():
 
 
 
-#Teclado
-# Va en su propio hilo para que esperar una tecla no pare lo demás
+# --- Teclado (en su propio hilo) ---
 def keyboard_listener():
     global simular_fuga, peticion_pendiente, aviso_no_comprensible
-    while True: #espera detectar teclas siempre
+    while True:
         try:
-            cmd = input().strip().lower() #quita espacios y lo pasa a minusculas
-        except EOFError: #si no hay teclado
+            cmd = input().strip().lower()
+        except EOFError:   # sin teclado
             return
         if cmd == 'k':
-            # Avería: cortamos el riego y en el próximo HEALTH? contestamos KO
+            # Avería: cortamos el riego y contestaremos KO
             simular_fuga = True
             print("\n[ENGINE] ¡FALLO FORZADO! En el próximo pulso de salud se enviará 'KO'...\n")
             cerrar_valvula("FUGA")
         elif cmd.startswith('a'):
-            # Riego manual: no abrimos directamente, se lo pedimos a Central
-            # como si fuéramos un operario, para que lo valide y lo registre
+            # Riego manual: se lo pedimos a la Central como un operario
             if not monitor_conectado:
                 print("[ENGINE] ESTACIÓN AVERIADA: sin monitor. No se admiten riegos.")
                 continue
             partes = cmd.split()
-            duracion = int(partes[1]) if len(partes) > 1 and partes[1].isdigit() else 10
+            duracion = 10
+            if len(partes) > 1 and partes[1].isdigit():
+                duracion = int(partes[1])
             publicar(TOPIC_SOLICITUDES, {"tipo": "SOLICITUD",
                                          "req_id": f"MAN-{ws_id}-{int(time.time())}",
                                          "op_id": f"MANUAL-{ws_id}",
@@ -293,45 +269,41 @@ def keyboard_listener():
 
 
 
-#Órdenes de Central por Kafka
+# --- Órdenes de la Central por Kafka ---
 
-# True si el mensaje es viejo: Kafka lo vuelve a entregar al reiniciarse o va
-# cifrado con una clave anterior. Se tira sin avisar
+# True si el mensaje es viejo (más de 30 s o anterior a nuestra clave actual)
 def mensaje_viejo(msg):
     if msg.timestamp is None or msg.timestamp < 0:
         return False
-    # Hora del mensaje (reloj de Central) pasada a nuestro reloj con el desfase
+    # Hora del mensaje pasada a nuestro reloj
     hora = msg.timestamp / 1000 + desfase_central
     if time.time() - hora > MAX_ANTIGUEDAD_KAFKA:
         return True
-    # Anterior a la clave actual: va cifrado con una clave que ya no tenemos
     try:
-        return hora < os.path.getmtime(os.path.join(DIR_DATOS, f"clave_{ws_id}.key")) - 1
+        hora_clave = os.path.getmtime(os.path.join(DIR_DATOS, f"clave_{ws_id}.key"))
+        return hora < hora_clave - 1
     except OSError:
         return False
 
 
-# Hilo que lee las órdenes (ABRIR, CERRAR) y las respuestas de Central.
-# También recoge el LATIDO de Central para saber si sigue viva
+# Hilo: lee órdenes (ABRIR, CERRAR), respuestas y latidos de Kafka
 def escuchar_ordenes(broker):
     global ultimo_latido, desfase_central, peticion_pendiente
     consumer = KafkaConsumer(
         bootstrap_servers=[broker],
-        group_id=f"wm_engine_{ws_id}",   # un grupo propio para cada estación
-        auto_offset_reset="latest",      # solo órdenes nuevas
-        enable_auto_commit=False,        # sin offsets guardados: si Kafka se reinicia, seguimos desde el final y no releemos lo viejo
-        metadata_max_age_ms=3000,        # refresca la información de Kafka cada 3 s
+        group_id=f"wm_engine_{ws_id}",   # un grupo para cada estación
+        auto_offset_reset="latest",      # solo mensajes nuevos
+        enable_auto_commit=False,        # sin offsets guardados: no relee lo viejo
+        metadata_max_age_ms=3000,
         value_deserializer=lambda b: json.loads(b.decode("utf-8")),
     )
-    consumer.subscribe([TOPIC_ORDENES, TOPIC_RESPUESTAS, TOPIC_SOLICITUDES]) #las ordenes de la central | el latido de central y la respuesta a los riegos manueales | el latido de los operarios
-    # Al arrancar saltamos al final de los topics: no queremos abrir la
-    # válvula por un ABRIR que se quedó en Kafka mientras estábamos apagados
+    consumer.subscribe([TOPIC_ORDENES, TOPIC_RESPUESTAS, TOPIC_SOLICITUDES])
+    # Al arrancar saltamos al final: no queremos órdenes antiguas
     limite = time.time() + 30
     while not consumer.assignment() and time.time() < limite:
         consumer.poll(timeout_ms=200)
     if consumer.assignment():
-        consumer.seek_to_end(*consumer.assignment()) #empieza a leer a partir de ahora, para no repetir los denegados de antes al no ejecutarse
-                            #pasa TODOS los buzones asignados como parametros
+        consumer.seek_to_end(*consumer.assignment())
         for tp in consumer.assignment():
             consumer.position(tp)
     while True:
@@ -340,51 +312,51 @@ def escuchar_ordenes(broker):
             for msg in registros:
                 orden = msg.value
                 if mensaje_viejo(msg):
-                    continue        # de antes de reiniciar Kafka o de una clave anterior: fuera sin error
+                    continue
                 if msg.topic == TOPIC_SOLICITUDES:
-                    #de aquí solo nos interesa el latido de los operarios
+                    # Aquí solo nos interesa el latido de los operarios
                     if orden.get("tipo") == "LATIDO_FO":
                         latidos_fo[orden.get("op_id")] = time.time()
                     continue
                 if msg.topic == TOPIC_RESPUESTAS and orden.get("tipo") == "LATIDO":
                     ultimo_latido = time.time()
-                    # El LATIDO lleva la hora de Central: comparándola con la
-                    # nuestra sabemos cuánto se desvía nuestro reloj del suyo
+                    # Con la hora de la Central calculamos el desfase de relojes
                     desfase_central = time.time() - orden.get("ts", time.time())
                     continue
                 if orden.get("ws_id") != ws_id or "cifrado" not in orden:
-                    continue        # es para otra estación (o no viene cifrado)
+                    continue        # es para otra estación
                 orden = descifrar(leer_clave(), orden["cifrado"])
                 if orden is None:
-                    peticion_pendiente = None   # ya hemos avisado: no repetir por timeout
+                    peticion_pendiente = None   # ya hemos avisado
                     avisar_no_comprensible()
                     continue
                 comunicacion_ok()
                 if msg.topic == TOPIC_RESPUESTAS:
                     if orden.get("op_id") == f"MANUAL-{ws_id}":
-                        peticion_pendiente = None   # ya ha contestado
-                        # Respuesta a un riego manual pedido desde esta estación
+                        peticion_pendiente = None   # respuesta a nuestro riego manual
                         print(f"[ENGINE] CENTRAL ({orden.get('tipo')}): {orden.get('mensaje')}")
                     continue
-                # La antigüedad se calcula con la hora de Central (nuestro reloj
-                # corregido con el desfase). Así, aunque el PC tenga la hora mal,
-                # no descartamos órdenes buenas
-                if (time.time() - desfase_central) - orden.get("ts", 0) > MAX_ANTIGUEDAD_ORDEN:
+                # Antigüedad de la orden con la hora de la Central
+                hora_central = time.time() - desfase_central
+                antiguedad = hora_central - orden.get("ts", 0)
+                if antiguedad > MAX_ANTIGUEDAD_ORDEN:
                     continue        # orden demasiado vieja
                 procesar_orden(orden)
 
 
-# Hilo que avisa si Central deja de mandar su LATIDO durante más de 6 s
+# Hilo: avisa si la Central deja de mandar su LATIDO más de 6 s
 def vigilar_central():
     global peticion_pendiente
     caida = False
     while True:
         time.sleep(1)
-        # Riego manual sin respuesta con Central viva: no ha entendido la petición (clave mala)
-        if (peticion_pendiente and time.time() - peticion_pendiente > ESPERA_RESPUESTA
-                and time.time() - ultimo_latido <= 6):
-            peticion_pendiente = None
-            avisar_no_comprensible()
+        # Riego manual sin respuesta y Central viva: no nos ha entendido
+        if peticion_pendiente:
+            sin_respuesta = time.time() - peticion_pendiente > ESPERA_RESPUESTA
+            central_viva = time.time() - ultimo_latido <= 6
+            if sin_respuesta and central_viva:
+                peticion_pendiente = None
+                avisar_no_comprensible()
         if time.time() - ultimo_latido > 6:
             if not caida:
                 print("\n[ENGINE] X Imposible conectar con WM_Central / gestor de colas.")
@@ -394,20 +366,22 @@ def vigilar_central():
             caida = False
 
 
-#Hilo que avisa si el operario del riego en curso deja de mandar su latido.
-#Solo lo enseña por pantalla: el riego sigue igual
+# Hilo: avisa si el operario del riego deja de mandar su latido (el riego sigue)
 def vigilar_fo():
-    avisado = None   #operario del que ya hemos avisado
+    avisado = None   # operario del que ya hemos avisado
     while True:
         time.sleep(1)
         with lock:
-            op = riego["op_id"] if riego["valvula_abierta"] else None
+            if riego["valvula_abierta"]:
+                op = riego["op_id"]
+            else:
+                op = None
             inicio = riego["inicio"]
-        #los riegos de Central y los manuales no tienen operario que vigilar
+        # Los riegos de Central y los manuales no tienen operario
         if not op or op == "CENTRAL" or op.startswith("MANUAL-"):
             avisado = None
             continue
-        #si todavía no ha llegado ningún latido contamos desde que se abrió la válvula
+        # Sin latidos todavía, contamos desde que se abrió la válvula
         ultimo = max(latidos_fo.get(op, 0), inicio)
         if time.time() - ultimo > TIMEOUT_FO:
             if avisado != op:
@@ -425,7 +399,7 @@ def procesar_orden(orden):
         ok, motivo = abrir_valvula(int(orden.get("duracion", 10)),
                                    orden.get("op_id"), orden.get("req_id"))
         if not ok:
-            # No hemos podido abrir: se lo decimos a Central para que deniegue
+            # No hemos podido abrir: se lo decimos a la Central
             print(f"[ENGINE] Rechazada: {motivo}")
             publicar(TOPIC_TELEMETRIA, {"tipo": "RECHAZO", "motivo": motivo,
                                         "op_id": orden.get("op_id"),
@@ -435,55 +409,55 @@ def procesar_orden(orden):
         cerrar_valvula(orden.get("motivo", "ORDEN_CENTRAL"))
 
 
-#Cerrar la válvula si se cierra la ventana o se para el proceso
+# Cierra la válvula si se cierra la ventana o se para el proceso
 def instalar_cierre_ventana():
     if sys.platform == "win32":
-        # En Windows, cerrar la ventana (la X) no le llega a Python como una
-        # señal normal: hay que registrarse en la consola con SetConsoleCtrlHandler
+        # Windows: hay que registrarse con SetConsoleCtrlHandler
         import ctypes
-        CTRL_CLOSE_EVENT = 2       # código que manda Windows al pulsar la X
+        CTRL_CLOSE_EVENT = 2       # código de la X de la ventana
         TipoManejador = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_uint)
 
-        def manejador(evento): #la llama windows al pulsar la X
+        def manejador(evento):
             if evento == CTRL_CLOSE_EVENT:
                 cerrar_valvula("CIERRE_VENTANA")
-                return 1           # lo hemos gestionado nosotros
-            return 0               # Ctrl+C y lo demás lo gestiona Python como siempre
+                return 1
+            return 0               # lo demás lo gestiona Python
 
-        # Se guarda en una variable global: si Python la borrara, Windows
-        # llamaría a una función que ya no existe y el programa se rompería
+        # Global para que Python no lo borre
         global _manejador_windows
         _manejador_windows = TipoManejador(manejador)
         ctypes.windll.kernel32.SetConsoleCtrlHandler(_manejador_windows, True)
     else:
-        # Linux / Mac / Docker: cerrar la ventana manda SIGHUP y docker stop manda SIGTERM
+        # Linux / Mac / Docker: SIGHUP (cerrar ventana) y SIGTERM (docker stop)
         def manejador_senal(signum, frame):
-            motivo = "CIERRE_VENTANA" if signum == signal.SIGHUP else "PROCESO_DETENIDO"
+            if signum == signal.SIGHUP:
+                motivo = "CIERRE_VENTANA"
+            else:
+                motivo = "PROCESO_DETENIDO"
             cerrar_valvula(motivo)
             sys.exit(0)
-        signal.signal(signal.SIGHUP, manejador_senal) #en vez de morirse, ejecuta esa funcion
+        signal.signal(signal.SIGHUP, manejador_senal)
         signal.signal(signal.SIGTERM, manejador_senal)
 
 
-# Si perdemos el monitor, lo volvemos a intentar cada 3 s hasta que vuelva
+# Si perdemos el Monitor, lo intentamos cada 3 s hasta que vuelva
 def reconectar_monitor(ip, puerto):
     while True:
-        time.sleep(3) #sin esto, lo intentaria miles de veces hasta comerse el procesador
+        time.sleep(3)
         try:
             s = socket.create_connection((ip, puerto), timeout=3)
             s.settimeout(5)
-            if s.recv(1024).decode("utf-8").startswith("ID#"): #si ha conectado, espera el saludo del monitor
-                                            #solo verifica que tenga id porque cada monitor tiene su puerto, asiq se conecta al mismo monitor
+            if s.recv(1024).decode("utf-8").startswith("ID#"):   # saludo del Monitor
                 s.settimeout(1.0)
-                return s #devuelve la llamada nueva
+                return s
             s.close()
-        except OSError: #si el monitor aun no está encecndido
+        except OSError:   # el Monitor aún no está
             pass
         print(f"[ENGINE] Monitor no disponible en {ip}:{puerto}. Reintentando en 3 s...")
 
 
 
-#Programa principal
+# --- Programa principal ---
 if __name__ == "__main__":
     if len(sys.argv) < 4:
         print("Uso: py WM_WS_E.py <ip_broker:puerto> <ip_monitor> <puerto_monitor>")
@@ -498,14 +472,14 @@ if __name__ == "__main__":
     print("      SIMULADOR DEL MOTOR (WM_WS_E)")
     print("=" * 50)
 
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM) #red y dir ip
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
-        #1. Nos conectamos al monitor y él nos dice qué estación somos
+        # 1. Nos conectamos al Monitor y nos dice qué estación somos
         sock.connect((ip_monitor, puerto_monitor))
         print(f"[ENGINE] Conectado al Monitor en {ip_monitor}:{puerto_monitor}")
         primera = sock.recv(1024).decode("utf-8").strip()
         if not primera.startswith("ID#"):
-            print(f"[ENGINE] Error: esperaba ID#<id> y llegó {primera!r}") #!r para ver qué llegó exactmanete
+            print(f"[ENGINE] Error: esperaba ID#<id> y llegó {primera!r}")
             sys.exit(1)
         ws_id = primera.split("#", 1)[1]
         print(f"[ENGINE] Estación asignada: {ws_id}")
@@ -533,7 +507,7 @@ if __name__ == "__main__":
         threading.Thread(target=vigilar_central, daemon=True).start()
         threading.Thread(target=vigilar_fo, daemon=True).start()
 
-        # A partir de aquí, cerrar la ventana cierra la válvula de forma ordenada
+        # Cerrar la ventana cierra la válvula de forma ordenada
         instalar_cierre_ventana()
 
         print("[ENGINE] Respondiendo 'OK' a los pulsos de salud.")
@@ -542,8 +516,8 @@ if __name__ == "__main__":
 
         threading.Thread(target=keyboard_listener, daemon=True).start()
 
-        # 4. Bucle principal: contestar a los HEALTH? del monitor
-        sock.settimeout(1.0)   # recv espera como mucho 1 s, así Ctrl+C funciona también en Windows
+        # 4. Bucle principal: contestar a los HEALTH? del Monitor
+        sock.settimeout(1.0)   # así Ctrl+C funciona también en Windows
         while True:
             try:
                 data = sock.recv(1024)
@@ -552,8 +526,7 @@ if __name__ == "__main__":
             except OSError:
                 data = b""
             if not data:
-                # Se ha caído el monitor: la estación queda averiada, cortamos el
-                # riego y esperamos a que vuelva
+                # Se ha caído el Monitor: cortamos el riego y esperamos a que vuelva
                 monitor_conectado = False
                 print("\n[ENGINE] ESTACIÓN AVERIADA: se ha perdido el Monitor.")
                 cerrar_valvula("MONITOR_CAIDO")
@@ -571,9 +544,7 @@ if __name__ == "__main__":
                     else:
                         sock.sendall(b"OK")
                 except OSError:
-                    # El monitor ya había cerrado el socket (por ejemplo, porque
-                    # tardamos en contestar). En la siguiente vuelta recv()
-                    # devolverá b"" y nos reconectaremos
+                    # El Monitor ya había cerrado: en la siguiente vuelta nos reconectamos
                     continue
     except ConnectionRefusedError:
         print(f"[ENGINE] Error: El Monitor no está escuchando en {ip_monitor}:{puerto_monitor}")
