@@ -122,6 +122,7 @@
   <!-- CLIMA -->
   <section id="p-clima" class="caja oculta">
     <h2>CLIMA Y ALERTAS (WM_W)</h2>
+    <p id="aviso-wm-w" class="oculta" style="color:var(--rojo)">⚠ WM_W no disponible. Clima sin actualizar.</p>
     <div class="tabla-scroll"><table>
       <thead><tr><th>ESTACIÓN</th><th>CIUDAD</th><th>TEMPERATURA</th><th>DESCRIPCIÓN</th><th>ACTUALIZADO</th>
                  <th>ALERTA</th><th>TEMPERATURA MANUAL</th></tr></thead>
@@ -186,6 +187,14 @@ function el(tag, attrs = {}, hijos = []) {
 }
 const etiqueta = (clase, texto) => el("span", { class: "etiqueta " + clase, text: texto });
 const siNo = v => v ? etiqueta("e-ok", "SÍ") : etiqueta("e-gris", "NO");
+// Fecha y hora en hora de Madrid (el servidor de Railway está en UTC)
+const FORMATO_MADRID = new Intl.DateTimeFormat("es-ES", { timeZone: "Europe/Madrid",
+  day: "2-digit", month: "2-digit", year: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit" });
+const horaMadrid = f => {
+  if (f === null || f === undefined || f === "") return "—";
+  const d = typeof f === "number" ? new Date(f * 1000) : new Date(f);   // número = segundos (time.time())
+  return isNaN(d) ? String(f) : FORMATO_MADRID.format(d);
+};
 const num = (v, d = 2) => (v === null || v === undefined || v === "") ? "—" : Number(v).toFixed(d);
 
 // ------------------------------------------------------------
@@ -294,7 +303,7 @@ function pintar() {
   const pie = document.getElementById("pie");
   pie.className = conectado ? "" : "desconexion";
   pie.textContent = conectado
-    ? `API_Central: ${CFG.central} · actualizado ${new Date().toLocaleTimeString()} · se refresca cada segundo`
+    ? `API_Central: ${CFG.central} · actualizado ${horaMadrid(Date.now() / 1000)} (Madrid) · se refresca cada segundo`
     : `✖ Sin conexión con API_Central (${CFG.central}). Reintentando…`;
 }
 
@@ -306,6 +315,10 @@ function pintarResumen() {
     el("span", { class: "chip" }, [el("i", { style: `background:${COLOR_ESTADO[est]}` }), `${cuenta[est] || 0} ${est.toLowerCase()}`])));
   const vivos = datos.operarios.filter(o => o.conectado).length;
   r.appendChild(el("span", { class: "chip", text: `👷 ${vivos}/${datos.operarios.length} operarios` }));
+  // WM_W caído (más de 15 s sin mandar clima): aviso arriba y en la pestaña de clima
+  const sinWmW = datos.clima.wm_w_disponible === false;
+  if (sinWmW) r.appendChild(el("span", { class: "chip", style: "color:var(--rojo)", text: "⚠ WM_W no disponible. Clima sin actualizar." }));
+  document.getElementById("aviso-wm-w").classList.toggle("oculta", !sinWmW);
 }
 
 function pintarPestanas() {
@@ -403,7 +416,7 @@ function pintarClima() {
       el("td", { text: esManual ? "(manual)" : (c.ciudad || "—") }),
       el("td", { text: esManual ? `${num(m, 1)} °C (manual)` : (c.temperatura !== undefined ? `${num(c.temperatura, 1)} °C` : "—") }),
       el("td", {}, c.error && !esManual ? [etiqueta("e-mal", "ERROR"), " " + c.error] : [esManual ? "Puesta a mano desde el Front" : (c.descripcion || "—")]),
-      el("td", { class: "mono", text: c.hora || "—" }),
+      el("td", { class: "mono", text: c.ts ? horaMadrid(c.ts) : (c.hora || "—") }),
       el("td", {}, [a ? etiqueta("e-aviso", `${a.motivo} ${num(a.temperatura, 1)} °C`) : etiqueta("e-ok", "SIN ALERTA")]),
       el("td", {}, [campo, " ",
         el("button", { class: "accion", onclick: () => ponerTemperatura(s.id) }, ["Poner"]), " ",
@@ -423,7 +436,7 @@ function pintarNoticias() {
   const COLOR = { INFO: "e-info", AVISO: "e-aviso", ERROR: "e-mal" };
   visibles.slice().reverse().forEach(e => t.appendChild(el("tr", { class: `n-${e.nivel}` + (recien.has(e.seq) ? " nuevo" : "") }, [
     el("td", { class: "mono", text: e.seq }),
-    el("td", { class: "mono", text: (e.fecha || "").slice(11, 19), title: e.fecha || "" }),
+    el("td", { class: "mono", text: horaMadrid(e.fecha), title: e.fecha || "" }),
     el("td", {}, [etiqueta(COLOR[e.nivel] || "e-gris", e.nivel)]),
     el("td", { class: "mono", text: e.tipo }), el("td", { text: e.quien }),
     el("td", { class: "mono", text: e.ip }), el("td", { text: e.texto }),

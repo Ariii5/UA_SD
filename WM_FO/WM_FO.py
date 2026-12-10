@@ -59,6 +59,23 @@ bandeja = queue.Queue()
 
 riego_activo = {"req_id": None, "ws_id": None}   # petición en curso, para quedarnos solo con sus mensajes
 ultimo_latido = time.time()                        # última vez que recibimos el LATIDO de Central
+broker_dir = None                                  # "ip:puerto" de Kafka, para ver si está vivo
+caido = "WM_Central"                               # quién falla cuando no llega el LATIDO
+
+
+# ¿Responde el broker de Kafka? Abre y cierra una conexión TCP (1 s máximo)
+def kafka_disponible():
+    try:
+        host, puerto = broker_dir.rsplit(":", 1)
+        socket.create_connection((host, int(puerto)), timeout=1).close()
+        return True
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+# Quién falla: si Kafka no responde es el gestor de colas, si no, la Central
+def quien_falla():
+    return "WM_Central" if kafka_disponible() else "Gestor de colas (Kafka)"
 
 
 
@@ -139,17 +156,18 @@ def mostrar_pendiente(m):
 #Hilo que vigila el LATIDO de Central. Si en 6 s no llega, el FO se para:
 #corta la espera del riego en curso y no manda peticiones nuevas hasta que vuelva
 def vigilar_central():
-    global central_caida
+    global central_caida, caido
     while True:
         time.sleep(1) #sin esto el procesador daria millones de vueltas por segundo y se petaria
         if time.time() - ultimo_latido > 6:
             if not central_caida:
-                print(f"\n[FO {op_id}] X Imposible conectar con WM_Central / gestor de colas. FO parado hasta que vuelva.")
+                caido = quien_falla()
+                print(f"\n[FO {op_id}] X {caido} no disponible. FO parado hasta que vuelva.")
                 central_caida = True
                 if riego_activo["req_id"]:
                     bandeja.put({"tipo": "CENTRAL_CAIDA", "req_id": riego_activo["req_id"]})
         elif central_caida:
-            print(f"\n[FO {op_id}]  WM_Central vuelve a estar disponible.")
+            print(f"\n[FO {op_id}]  {caido} vuelve a estar disponible.")
             central_caida = False
 
 
@@ -189,7 +207,7 @@ def enviar(mensaje):
         producer.flush(timeout=5) #lo envia todo y el timeout es para esperar a que kafka confirme
         return True
     except Exception:
-        print(f"[FO {op_id}] X Imposible conectar con WM_Central / gestor de colas.")
+        print(f"[FO {op_id}] X {quien_falla()} no disponible.")
         return False
 
 
@@ -206,7 +224,7 @@ def vaciar_bandeja():
 #Devuelve True si acabó bien y False si se denegó o se perdió por el camino
 def solicitar_riego(ws_id, duracion):
     if central_caida:
-        print(f"[FO {op_id}] X WM_Central no está disponible. No se envía la petición.")
+        print(f"[FO {op_id}] X {caido} no disponible. No se envía la petición.")
         return False
     #Cada petición lleva un id único para saber qué mensajes son suyos
     req_id = f"{op_id}-{uuid.uuid4().hex[:8]}"
@@ -235,13 +253,13 @@ def esperar_riego(req_id, ws_id, autorizado=False):
                 if autorizado:
                     print(f"\n[FO {op_id}] X Se ha perdido la comunicación con {ws_id} durante el riego.")
                 else:
-                    print(f"[FO {op_id}] X Imposible conectar con WM_Central. Petición abandonada.")
+                    print(f"[FO {op_id}] X {quien_falla()} no disponible. Petición abandonada.")
                 return False
             if m.get("req_id") != req_id: #si no es mi riego, pasa al siguiente
                 continue
             tipo = m.get("tipo")
             if tipo == "CENTRAL_CAIDA":
-                print(f"[FO {op_id}] X Se para el seguimiento del riego en {ws_id}: WM_Central no responde.")
+                print(f"[FO {op_id}] X Se para el seguimiento del riego en {ws_id}: {caido} no disponible.")
                 return False
             if tipo == "INFO":
                 print(f"[FO {op_id}] · {m['mensaje']}")
@@ -270,7 +288,7 @@ def esperar_riego(req_id, ws_id, autorizado=False):
 #Pide a Central la lista de estaciones y la enseña. Espera la respuesta 5 s
 def listar_estaciones():
     if central_caida:
-        print(f"[FO {op_id}] X WM_Central no está disponible.")
+        print(f"[FO {op_id}] X {caido} no disponible.")
         return
     req_id = f"{op_id}-{uuid.uuid4().hex[:8]}"
     vaciar_bandeja()
@@ -291,7 +309,7 @@ def listar_estaciones():
                     marca = "  <- disponible" if e["estado"] == "DISPONIBLE" else ""
                     print(f"  {e['ws_id']:<7} {e['ubicacion']:<23} {e['estado']}{marca}") #el <7 y <23 para que el texto ocupe siempre 7 y 23 carácteres para que se alinee
                 return
-        print(f"[FO {op_id}] X Imposible conectar con WM_Central.") #para el break
+        print(f"[FO {op_id}] X {quien_falla()} no disponible.") #para el break
     finally:
         riego_activo.update(req_id=None, ws_id=None)
 
@@ -359,7 +377,7 @@ def modo_fichero(ruta):
     print(f"[FO {op_id}] {len(peticiones)} peticiones cargadas de {ruta.strip().strip(chr(34)).strip(chr(39))}")
     for i, (ws_id, duracion) in enumerate(peticiones, 1):
         if central_caida:
-            print(f"[FO {op_id}] Esperando a que vuelva WM_Central para seguir con el fichero...")
+            print(f"[FO {op_id}] Esperando a que vuelva {caido} para seguir con el fichero...")
             while central_caida:
                 time.sleep(1)
         print(f"\n[FO {op_id}] ---- Servicio {i}/{len(peticiones)} ----")
@@ -400,13 +418,14 @@ def modo_interactivo():
 
 def iniciar_operario():
     #global: queremos cambiar las variables de arriba, no crear unas nuevas dentro de la función
-    global op_id, producer, ultimo_latido, mi_ip
+    global op_id, producer, ultimo_latido, mi_ip, broker_dir
     parser = argparse.ArgumentParser(description="Aplicación del Operario (WM_FO)")
     parser.add_argument("--broker", required=True, help="IP y puerto de Kafka (ej: localhost:9092)")
     parser.add_argument("--id", required=True, help="ID único del operario (ej: FO-01)")
     parser.add_argument("--fichero", help="Fichero con peticiones (modo automático)")
     args = parser.parse_args()
     op_id = args.id
+    broker_dir = args.broker
     mi_ip = obtener_ip()
 
     print("=======================================")
@@ -427,7 +446,7 @@ def iniciar_operario():
         )
         consumer = crear_consumidor(args.broker)
     except NoBrokersAvailable:
-        print(f"X No hay broker Kafka disponible en {args.broker}")
+        print(f"X Gestor de colas (Kafka) no disponible en {args.broker}")
         sys.exit(1)
 
     # Hilos en segundo plano: uno lee de Kafka, otro vigila el latido de Central

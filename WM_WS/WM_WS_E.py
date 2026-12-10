@@ -40,6 +40,7 @@ TOPIC_SOLICITUDES = "wm_solicitudes" # Engine -> Central (riego manual desde la 
 TOPIC_RESPUESTAS = "wm_respuestas"   # Central -> quien pidió el riego (y el LATIDO)
 
 MAX_ANTIGUEDAD_ORDEN = 4    # las órdenes con más de 4 s se ignoran
+MAX_ANTIGUEDAD_KAFKA = 30   # cualquier mensaje de Kafka más viejo se descarta sin avisar
 TIMEOUT_FO = 6              #segundos sin latido del operario para avisar de que ha caído
 latidos_fo = {}             #última vez que llegó el latido de cada operario: {"FO-01": hora}
 aviso_sin_clave = False     #para no repetir el aviso de "sin clave" cada segundo
@@ -47,6 +48,29 @@ desfase_central = 0.0       # segundos que nuestro reloj va por delante del de C
 producer = None             # productor de Kafka, se crea en el main
 ws_id = None                # nuestro ID, nos lo dice el monitor al conectarnos
 ultimo_latido = time.time() # última vez que recibimos el LATIDO de Central
+ESPERA_RESPUESTA = 5        # segundos esperando la respuesta a un riego manual
+peticion_pendiente = None   # hora del último "a N" aún sin respuesta
+aviso_no_comprensible = False  # ya se ha avisado en esta petición
+comunicacion_rota = False      # hubo aviso y aún no ha llegado nada bueno de Central
+MSG_NO_COMPRENSIBLE = "[ENGINE] Mensajes con WM_Central no comprensibles."
+
+
+# Avisa (una vez) de que no nos entendemos con Central (clave mala)
+def avisar_no_comprensible():
+    global aviso_no_comprensible, comunicacion_rota
+    comunicacion_rota = True
+    if not aviso_no_comprensible:
+        print("\n" + MSG_NO_COMPRENSIBLE)
+        aviso_no_comprensible = True
+
+
+# Ha llegado algo de Central bien descifrado: si habíamos avisado, lo decimos
+def comunicacion_ok():
+    global aviso_no_comprensible, comunicacion_rota
+    if comunicacion_rota:
+        print("\n[ENGINE] Comunicación con WM_Central restablecida.")
+        comunicacion_rota = False
+    aviso_no_comprensible = False
 
 # Carpeta donde guardamos lo que llevamos regado, por si el programa muere a mitad
 DIR_DATOS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "datos")
@@ -235,7 +259,7 @@ def bucle_caudalimetro():
 #Teclado
 # Va en su propio hilo para que esperar una tecla no pare lo demás
 def keyboard_listener():
-    global simular_fuga
+    global simular_fuga, peticion_pendiente, aviso_no_comprensible
     while True: #espera detectar teclas siempre
         try:
             cmd = input().strip().lower() #quita espacios y lo pasa a minusculas
@@ -259,6 +283,8 @@ def keyboard_listener():
                                          "op_id": f"MANUAL-{ws_id}",
                                          "duracion": duracion})
             print(f"[ENGINE] Petición de riego manual ({duracion}s) enviada a CENTRAL...")
+            peticion_pendiente = time.time()   # si no contesta en 5 s, avisamos
+            aviso_no_comprensible = False      # el aviso sale una vez por petición
         elif cmd == 'p':
             cerrar_valvula("PARADA_MANUAL")
         elif cmd == 'o':
@@ -269,14 +295,31 @@ def keyboard_listener():
 
 #Órdenes de Central por Kafka
 
+# True si el mensaje es viejo: Kafka lo vuelve a entregar al reiniciarse o va
+# cifrado con una clave anterior. Se tira sin avisar
+def mensaje_viejo(msg):
+    if msg.timestamp is None or msg.timestamp < 0:
+        return False
+    # Hora del mensaje (reloj de Central) pasada a nuestro reloj con el desfase
+    hora = msg.timestamp / 1000 + desfase_central
+    if time.time() - hora > MAX_ANTIGUEDAD_KAFKA:
+        return True
+    # Anterior a la clave actual: va cifrado con una clave que ya no tenemos
+    try:
+        return hora < os.path.getmtime(os.path.join(DIR_DATOS, f"clave_{ws_id}.key")) - 1
+    except OSError:
+        return False
+
+
 # Hilo que lee las órdenes (ABRIR, CERRAR) y las respuestas de Central.
 # También recoge el LATIDO de Central para saber si sigue viva
 def escuchar_ordenes(broker):
-    global ultimo_latido, desfase_central
+    global ultimo_latido, desfase_central, peticion_pendiente
     consumer = KafkaConsumer(
         bootstrap_servers=[broker],
         group_id=f"wm_engine_{ws_id}",   # un grupo propio para cada estación
         auto_offset_reset="latest",      # solo órdenes nuevas
+        enable_auto_commit=False,        # sin offsets guardados: si Kafka se reinicia, seguimos desde el final y no releemos lo viejo
         metadata_max_age_ms=3000,        # refresca la información de Kafka cada 3 s
         value_deserializer=lambda b: json.loads(b.decode("utf-8")),
     )
@@ -296,6 +339,8 @@ def escuchar_ordenes(broker):
         for registros in lotes.values():
             for msg in registros:
                 orden = msg.value
+                if mensaje_viejo(msg):
+                    continue        # de antes de reiniciar Kafka o de una clave anterior: fuera sin error
                 if msg.topic == TOPIC_SOLICITUDES:
                     #de aquí solo nos interesa el latido de los operarios
                     if orden.get("tipo") == "LATIDO_FO":
@@ -311,10 +356,13 @@ def escuchar_ordenes(broker):
                     continue        # es para otra estación (o no viene cifrado)
                 orden = descifrar(leer_clave(), orden["cifrado"])
                 if orden is None:
-                    print("[ENGINE] Mensaje de CENTRAL que no se puede descifrar: la clave no es la correcta.")
+                    peticion_pendiente = None   # ya hemos avisado: no repetir por timeout
+                    avisar_no_comprensible()
                     continue
+                comunicacion_ok()
                 if msg.topic == TOPIC_RESPUESTAS:
                     if orden.get("op_id") == f"MANUAL-{ws_id}":
+                        peticion_pendiente = None   # ya ha contestado
                         # Respuesta a un riego manual pedido desde esta estación
                         print(f"[ENGINE] CENTRAL ({orden.get('tipo')}): {orden.get('mensaje')}")
                     continue
@@ -328,9 +376,15 @@ def escuchar_ordenes(broker):
 
 # Hilo que avisa si Central deja de mandar su LATIDO durante más de 6 s
 def vigilar_central():
+    global peticion_pendiente
     caida = False
     while True:
         time.sleep(1)
+        # Riego manual sin respuesta con Central viva: no ha entendido la petición (clave mala)
+        if (peticion_pendiente and time.time() - peticion_pendiente > ESPERA_RESPUESTA
+                and time.time() - ultimo_latido <= 6):
+            peticion_pendiente = None
+            avisar_no_comprensible()
         if time.time() - ultimo_latido > 6:
             if not caida:
                 print("\n[ENGINE] X Imposible conectar con WM_Central / gestor de colas.")

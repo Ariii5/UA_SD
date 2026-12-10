@@ -128,6 +128,21 @@ def colorear_estado(estado: str) -> str:
 # Lo usan varios hilos, por eso va con lock
 lock_monitores = threading.Lock()
 monitores_conectados = {}
+ip_estaciones = {}   # IP que declaró cada estación en su REG (para auditar lo que llega por Kafka)
+
+
+# IP de la estación para la auditoría: la que declaró al autenticarse
+def ip_ws(ws_id):
+    return ip_estaciones.get(ws_id, "-")
+
+
+# IP de quien pide un riego: la del FO; en los manuales, la de la estación
+def ip_sol(sol):
+    if sol.get("ip"):
+        return sol["ip"]
+    if str(sol.get("op_id", "")).startswith("MANUAL-"):
+        return ip_ws(sol.get("ws_id"))
+    return "-"
 
 # Estaciones que estaban bloqueadas (naranja) cuando les entró una avería.
 # Al arreglarse tienen que volver a naranja, no a verde
@@ -271,6 +286,9 @@ def comprobar_trama_registro(linea):
     if not registro[2]:
         raise AutenticacionFallida("DADA_DE_BAJA", "no está registrada en el Registry", ws_id)
 
+    # Sin token (el monitor no se ha registrado o ya lo gastó)
+    if not partes[2].strip():
+        raise AutenticacionFallida("TOKEN_INVALIDO", "no tiene token (ya se usó o no se ha registrado)", ws_id)
     # El token llega cifrado con NUESTRA clave pública: solo nuestra privada lo descifra
     try:
         token = claves_central.cargar_privada().decrypt(base64.b64decode(partes[2]), OAEP).decode("utf-8")
@@ -307,6 +325,17 @@ def comprobar_trama_registro(linea):
         except ValueError:
             pass
     return ws_id, publica_monitor, ip_declarada
+
+
+# IP que declara el monitor en REG#...#ip (o None). Para auditar también los fallos
+def ip_de_trama(linea):
+    partes = (linea or "").split("#")
+    if len(partes) != 5:
+        return None
+    try:
+        return str(ipaddress.ip_address(partes[4].strip()))
+    except ValueError:
+        return None
 
 
 # Cada línea que manda el monitor después de autenticarse va cifrada con su
@@ -357,6 +386,7 @@ def handle_monitor_client(client_socket, client_address):
         print(f"[CENTRAL] Handshake superado con {client_address}. Esperando registro...")
 
         # --- 2. Autenticación: REG#id#token_cifrado#publica_monitor[#ip] ---
+        linea = None
         try:
             linea, resto = leer_linea(client_socket)
             ws_id_pedido, publica_monitor, ip_declarada = comprobar_trama_registro(linea)
@@ -365,15 +395,17 @@ def handle_monitor_client(client_socket, client_address):
             # (con TOKEN_CADUCADO: "Vuelve a registrarte")
             client_socket.sendall(NACK + f"{fallo.motivo}\n".encode("utf-8"))
             print(f"[CENTRAL] Autenticación rechazada ({fallo.ws_id}): {fallo.frase}")
-            # En los fallos la IP es la de la conexión: lo que diga el que llama no es de fiar
+            # En los fallos también la IP declarada en REG; la de la conexión va en datos
             auditar("AUTH_FALLIDA", fallo.texto,
-                    nivel="AVISO", quien=fallo.ws_id, ip=ip, datos={"motivo": fallo.motivo})
+                    nivel="AVISO", quien=fallo.ws_id, ip=ip_de_trama(linea) or ip,
+                    datos={"motivo": fallo.motivo, "ip_conexion": ip})
             return
         except BDNoDisponible:
             #sin base de datos no se puede comprobar el token
             client_socket.sendall(NACK + b"BD_NO_DISPONIBLE\n")
             auditar("AUTH_FALLIDA", f"Conexión desde {ip} rechazada: base de datos no disponible",
-                    nivel="AVISO", quien="DESCONOCIDO", ip=ip, datos={"motivo": "BD_NO_DISPONIBLE"})
+                    nivel="AVISO", quien="DESCONOCIDO", ip=ip_de_trama(linea) or ip,
+                    datos={"motivo": "BD_NO_DISPONIBLE", "ip_conexion": ip})
             return
         except socket.timeout:
             client_socket.sendall(NACK + b"TIMEOUT_REGISTRO\n")
@@ -397,9 +429,10 @@ def handle_monitor_client(client_socket, client_address):
             client_socket.sendall(NACK + b"DUPLICADO\n")
             print(f"[CENTRAL] Rechazado: ya hay un Monitor conectado como {ws_id_pedido}.")
             auditar("AUTH_FALLIDA", f"{ws_id_pedido} rechazada: ya hay un monitor conectado con ese ID",
-                    nivel="AVISO", quien=ws_id_pedido, ip=ip_conexion, datos={"motivo": "DUPLICADO"})
+                    nivel="AVISO", quien=ws_id_pedido, ip=ip, datos={"motivo": "DUPLICADO", "ip_conexion": ip_conexion})
             return
         ws_id = ws_id_pedido   # a partir de aquí el finally la dará por desconectada al salir
+        ip_estaciones[ws_id] = ip   # para auditar con su IP lo que llegue por Kafka
 
         # --- Clave simétrica de la estación ---
         # Una nueva en cada autenticación (Fernet: AES-128 + HMAC-SHA256). Se guarda
@@ -521,6 +554,9 @@ alertas_clima = {}
 clima = {}
 fuera_por_clima = set()   #las que hemos puesto en FUERA DE SERVICIO por el clima (no por el admin)
 clima_manual = {}         #temperatura puesta a mano desde el Front: {ws_id: temperatura}
+TIMEOUT_WM_W = 15            #segundos sin clima de WM_W para darlo por caído
+ultimo_clima_wm_w = time.time()   #última vez que WM_W mandó clima (o el arranque de Central)
+wm_w_caido = False
 
 #Estaciones de las que llegan mensajes que no se pueden descifrar: {ws_id: estado que tenían antes}
 estaciones_clave_mala = {}
@@ -569,7 +605,7 @@ def abrir_sobre(topic, m):
         if topic == TOPIC_TELEMETRIA or str(m.get("op_id", "")).startswith("MANUAL-"):
             print(f"[CENTRAL-RIEGO] Ignorado un mensaje de estación sin cifrar: {m.get('tipo')} de {m.get('ws_id')}")
             auditar("MENSAJE_NO_DESCIFRABLE", f"Mensaje sin cifrar de {m.get('ws_id')} ignorado",
-                    nivel="AVISO", quien=str(m.get("ws_id")), datos={"tipo": m.get("tipo")})
+                    nivel="AVISO", quien=str(m.get("ws_id")), ip=ip_ws(m.get("ws_id")), datos={"tipo": m.get("tipo")})
             return None
         return m
     ws_id = m.get("ws_id")
@@ -593,7 +629,7 @@ def clave_incorrecta(ws_id):
     estaciones_clave_mala[ws_id] = estado
     auditar("MENSAJE_NO_DESCIFRABLE",
             f"Mensaje de {ws_id} que no se puede descifrar: clave incorrecta. Estación fuera de servicio",
-            nivel="AVISO", quien=ws_id, datos={"estado_anterior": estado})
+            nivel="AVISO", quien=ws_id, ip=ip_ws(ws_id), datos={"estado_anterior": estado})
     if estado not in ("DESCONECTADA", "AVERIADA"):
         actualizar_estado_estacion(ws_id, "FUERA DE SERVICIO")
 
@@ -609,7 +645,7 @@ def clave_correcta(ws_id):
             fuera_por_clima.add(ws_id)
         elif anterior in ("DISPONIBLE", "REGANDO"):
             actualizar_estado_estacion(ws_id, "DISPONIBLE")
-    auditar("CLAVE_CORRECTA", f"{ws_id} vuelve a cifrar con la clave correcta", quien=ws_id)
+    auditar("CLAVE_CORRECTA", f"{ws_id} vuelve a cifrar con la clave correcta", quien=ws_id, ip=ip_ws(ws_id))
 
 
 # Manda un mensaje al operario que hizo la petición 'sol'
@@ -627,7 +663,7 @@ def responder_operario(tipo, sol, mensaje, **extra):
 def denegar(sol, motivo):
     print(f"[CENTRAL-RIEGO] DENEGADO {sol.get('op_id')} -> {sol.get('ws_id')}: {motivo}")
     auditar("RIEGO_DENEGADO", f"Riego denegado a {sol.get('op_id')} en {sol.get('ws_id')}: {motivo}",
-            nivel="AVISO", quien=sol.get("op_id"), ip=sol.get("ip", "-"),
+            nivel="AVISO", quien=sol.get("op_id"), ip=ip_sol(sol),
             datos={"ws_id": sol.get("ws_id"), "req_id": sol.get("req_id"), "motivo": motivo})
     responder_operario("DENEGADO", sol, motivo)
 
@@ -638,9 +674,9 @@ def procesar_solicitud(sol):
     op_id = sol.get("op_id")
     ws_id = sol.get("ws_id")
     print(f"[CENTRAL-RIEGO] Petición de {op_id}: regar {ws_id} durante {sol.get('duracion')}s")
-    # La IP la manda el FO en el mensaje; los riegos de Central y los manuales no la llevan
+    # La IP la manda el FO en el mensaje; en los manuales, la de la estación
     auditar("RIEGO_SOLICITADO", f"{op_id} pide regar {ws_id} durante {sol.get('duracion')}s",
-            quien=op_id, ip=sol.get("ip", "-"),
+            quien=op_id, ip=ip_sol(sol),
             datos={"ws_id": ws_id, "req_id": sol.get("req_id"), "duracion": sol.get("duracion")})
     responder_operario("INFO", sol, f"CENTRAL ha recibido la petición. Comprobando {ws_id}...")
 
@@ -717,8 +753,8 @@ def procesar_evento_ws(ev):
         actualizar_estado_estacion(ws_id, "REGANDO")
         print(f"[CENTRAL-RIEGO] {ws_id} REGANDO para {ev.get('op_id')}")
         auditar("RIEGO_INICIO", f"Riego iniciado en {ws_id} para {ev.get('op_id')}",
-                quien=ws_id,   # la IP del engine no la sabemos (llega por Kafka); la del operario va en datos
-                datos={"op_id": ev.get("op_id"), "ip_operario": pend["sol"].get("ip", "-"),
+                quien=ws_id, ip=ip_ws(ws_id),   # llega por Kafka: la IP que declaró en REG; la del operario va en datos
+                datos={"op_id": ev.get("op_id"), "ip_operario": ip_sol(pend["sol"]),
                        "req_id": ev.get("req_id"), "duracion": pend["sol"].get("duracion")})
         responder_operario("AUTORIZADO", pend["sol"],
                            f"Riego AUTORIZADO. {ws_id} ha abierto la electroválvula.")
@@ -809,8 +845,8 @@ def procesar_evento_ws(ev):
             litros = ev.get("litros")
         auditar("RIEGO_FIN", f"Riego terminado en {ws_id} ({motivo}). {litros} litros en {ev.get('duracion')} s",
                 nivel="AVISO" if motivo in ("FUGA", "MONITOR_CAIDO") else "INFO",
-                quien=ws_id,
-                datos={"op_id": ev.get("op_id"), "ip_operario": act["sol"].get("ip", "-") if act else "-",
+                quien=ws_id, ip=ip_ws(ws_id),
+                datos={"op_id": ev.get("op_id"), "ip_operario": ip_sol(act["sol"]) if act else "-",
                        "req_id": ev.get("req_id"), "motivo": motivo,
                        "litros": litros, "duracion": ev.get("duracion"),
                        "estado_nuevo": get_estado_estacion(ws_id)})
@@ -825,6 +861,14 @@ def procesar_evento_ws(ev):
 #  - riegos en marcha de los que no sabemos nada en 8 s (engine caído o FIN
 #    perdido) -> se dan por terminados, para que la estación no se quede
 #    ocupada para siempre
+#WM_W manda clima cada 4 s: si pasan más de 15 s sin nada, se audita (una vez)
+def vigilar_wm_w(ahora):
+    global wm_w_caido
+    if not wm_w_caido and ahora - ultimo_clima_wm_w > TIMEOUT_WM_W:
+        wm_w_caido = True
+        auditar("WM_W_NO_DISPONIBLE", "WM_W no disponible. Clima sin actualizar.", nivel="AVISO", quien="WM_W")
+
+
 def vigilar_timeouts():
     while True:
         time.sleep(1)
@@ -852,8 +896,8 @@ def vigilar_timeouts():
                 segundos = round(float(a["transcurrido"] or 0.0), 1)
                 sumar_litros(ws, litros)
                 auditar("RIEGO_FIN", f"Riego terminado en {ws} (SIN_NOTICIAS_ESTACION). {litros} litros en {segundos} s",
-                        nivel="AVISO", quien=ws,
-                        datos={"op_id": a["op_id"], "ip_operario": a["sol"].get("ip", "-"),
+                        nivel="AVISO", quien=ws, ip=ip_ws(ws),
+                        datos={"op_id": a["op_id"], "ip_operario": ip_sol(a["sol"]),
                                "req_id": a["req_id"], "motivo": "SIN_NOTICIAS_ESTACION",
                                "litros": litros, "duracion": segundos,
                                "estado_nuevo": get_estado_estacion(ws)})
@@ -868,6 +912,7 @@ def vigilar_timeouts():
                     operarios_vivos[op]["caido"] = True
             for op, ip in caidos:
                 auditar("FO_CAIDO", f"El operario {op} no da señales de vida", nivel="AVISO", quien=op, ip=ip)
+            vigilar_wm_w(ahora)
         except Exception as e:
             # Si Kafka está caído, enviar() da error. Con el try el hilo sigue
             # vivo y lo vuelve a intentar en la siguiente vuelta
@@ -1259,9 +1304,14 @@ def quitar_alerta_clima(ws_id, quien="WM_W", ip="-"):
 
 #WM_W manda en cada vuelta el clima de cada estación (o su error)
 def guardar_clima(ws_id, datos, ip="-"):
+    global ultimo_clima_wm_w, wm_w_caido
+    ultimo_clima_wm_w = time.time()
+    if wm_w_caido:   # WM_W vuelve: se avisa una vez
+        wm_w_caido = False
+        auditar("WM_W_DISPONIBLE", "WM_W vuelve a estar disponible. Clima actualizado.", quien="WM_W", ip=ip)
     with lock_clima:
         anterior = clima.get(ws_id, {})
-        clima[ws_id] = dict(datos, hora=time.strftime("%H:%M:%S"))
+        clima[ws_id] = dict(datos, hora=time.strftime("%H:%M:%S"), ts=time.time())   # ts: el Front la pasa a hora de Madrid
     error = datos.get("error")
     if error and error != anterior.get("error"):
         auditar("ERROR", f"WM_W no puede consultar el clima de {ws_id}: {error}", nivel="ERROR",
@@ -1748,6 +1798,11 @@ const segundos = {};   // conserva lo que el usuario escribe en cada estación e
 
 function clase(estado){ return estado === "FUERA DE SERVICIO" ? "FUERA" : estado; }
 
+// Fecha y hora de Madrid (en Railway el servidor está en UTC)
+const FORMATO_MADRID = new Intl.DateTimeFormat("es-ES", { timeZone: "Europe/Madrid",
+  day: "2-digit", month: "2-digit", year: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit" });
+const horaMadrid = f => { const d = new Date(f); return (!f || isNaN(d)) ? (f || "—") : FORMATO_MADRID.format(d); };
+
 function el(tag, attrs = {}, hijos = []) {
   const e = document.createElement(tag);
   for (const [k, v] of Object.entries(attrs)) {
@@ -1949,7 +2004,7 @@ function pintarEventos() {
     const fila = el("tr", {class:`fila e-${e.nivel}` + (recienLlegados.has(e.seq) ? " nuevo" : ""),
                            title:"Pulsa para ver los detalles"}, [
       el("td", {class:"seq", text:e.seq}),
-      el("td", {class:"hora", text:(e.fecha || "").slice(11, 19), title:e.fecha}),
+      el("td", {class:"hora", text:horaMadrid(e.fecha), title:e.fecha}),
       el("td", {}, [el("span", {class:`nivel n-${e.nivel}`, text:e.nivel})]),
       el("td", {class:"tipo", text:e.tipo}),
       el("td", {class:"quien", text:e.quien}),
@@ -1985,7 +2040,7 @@ setInterval(refrescarEventos, 1000);
 #    GET    /operarios           operarios, si están conectados, su IP y sus riegos
 #    GET    /riegos              riegos en curso
 #    GET    /eventos?desde=N     eventos de la auditoría con seq mayor que N
-#    GET    /clima               clima, alertas y temperaturas manuales
+#    GET    /clima               clima, alertas, temperaturas manuales y wm_w_disponible
 #    POST   /estaciones/{id}/riego    body {"segundos": 20} (id ALL = todas)
 #    DELETE /estaciones/{id}/riego    parada manual (id ALL = todas)
 #    PUT    /estaciones/{id}/estado   body {"accion": "bloquear" o "activar"}
@@ -2174,7 +2229,7 @@ class ManejadorPanelWeb(http.server.BaseHTTPRequestHandler):
         elif partes == ["clima"]:
             with lock_clima:
                 self._json(200, {"clima": dict(clima), "alertas": dict(alertas_clima),
-                                 "manual": dict(clima_manual)})
+                                 "manual": dict(clima_manual), "wm_w_disponible": not wm_w_caido})
         else:
             self._responder(404, "text/plain; charset=utf-8", "No encontrado")
 
